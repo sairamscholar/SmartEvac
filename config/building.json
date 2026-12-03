@@ -1,0 +1,73 @@
+{
+  "name": "Temporary O-shaped academic floor",
+  "coordinate_note": "All coordinates and displayed room footprints use temporary schematic units, not measured building dimensions.",
+  "floorplan": {
+    "outer_boundary": [
+      {"x": 0, "y": 0},
+      {"x": 120, "y": 0},
+      {"x": 120, "y": 100},
+      {"x": 0, "y": 100},
+      {"x": 0, "y": 0}
+    ],
+    "courtyard_boundary": [
+      {"x": 45, "y": 35},
+      {"x": 75, "y": 35},
+      {"x": 75, "y": 65},
+      {"x": 45, "y": 65},
+      {"x": 45, "y": 35}
+    ],
+    "display_room_size": {"width": 14, "height": 9}
+  },
+  "nodes": [
+    {"id": "I-NW", "name": "Northwest intersection", "type": "intersection", "coordinates": {"x": 25, "y": 80}},
+    {"id": "I-NE", "name": "Northeast intersection", "type": "intersection", "coordinates": {"x": 95, "y": 80}},
+    {"id": "I-SE", "name": "Southeast intersection", "type": "intersection", "coordinates": {"x": 95, "y": 20}},
+    {"id": "I-SW", "name": "Southwest intersection", "type": "intersection", "coordinates": {"x": 25, "y": 20}},
+    {"id": "C-N", "name": "North corridor", "type": "corridor", "coordinates": {"x": 60, "y": 80}, "sensor_ids": ["S07"]},
+    {"id": "C-E", "name": "East corridor", "type": "corridor", "coordinates": {"x": 95, "y": 50}},
+    {"id": "C-S", "name": "South corridor", "type": "corridor", "coordinates": {"x": 60, "y": 20}},
+    {"id": "C-W", "name": "West corridor", "type": "corridor", "coordinates": {"x": 25, "y": 50}},
+    {"id": "C-COURT", "name": "Courtyard access corridor", "type": "corridor", "coordinates": {"x": 60, "y": 68}},
+    {"id": "R01", "name": "Classroom 1", "type": "classroom", "coordinates": {"x": 38, "y": 92}, "sensor_ids": ["S01"]},
+    {"id": "R02", "name": "Classroom 2", "type": "classroom", "coordinates": {"x": 78, "y": 92}},
+    {"id": "R03", "name": "Classroom 3", "type": "classroom", "coordinates": {"x": 110, "y": 70}},
+    {"id": "R04", "name": "Classroom 4", "type": "classroom", "coordinates": {"x": 110, "y": 53}, "sensor_ids": ["S02"]},
+    {"id": "R05", "name": "Classroom 5", "type": "classroom", "coordinates": {"x": 80, "y": 8}},
+    {"id": "R06", "name": "Classroom 6", "type": "classroom", "coordinates": {"x": 40, "y": 8}},
+    {"id": "LAB01", "name": "Laboratory 1", "type": "laboratory", "coordinates": {"x": 110, "y": 35}, "sensor_ids": ["S03"]},
+    {"id": "LAB02", "name": "Laboratory 2", "type": "laboratory", "coordinates": {"x": 60, "y": 8}, "sensor_ids": ["S04"]},
+    {"id": "FAC01", "name": "Faculty room", "type": "faculty_room", "coordinates": {"x": 10, "y": 67}, "sensor_ids": ["S05"]},
+    {"id": "STF01", "name": "Staff room", "type": "staff_room", "coordinates": {"x": 58, "y": 92}},
+    {"id": "STO01", "name": "Storage room", "type": "storage_room", "coordinates": {"x": 10, "y": 33}},
+    {"id": "COM01", "name": "Common area", "type": "common_area", "coordinates": {"x": 80, "y": 68}, "sensor_ids": ["S06"]},
+    {"id": "COURT", "name": "Central open courtyard", "type": "courtyard", "coordinates": {"x": 60, "y": 50}},
+    {"id": "EXIT-N", "name": "North emergency exit", "type": "exit", "coordinates": {"x": 8, "y": 80}},
+    {"id": "EXIT-S", "name": "South emergency exit", "type": "exit", "coordinates": {"x": 112, "y": 20}}
+  ],
+  "edges": [
+    {"source": "I-NW", "target": "C-N"},
+    {"source": "C-N", "target": "I-NE"},
+    {"source": "I-NE", "target": "C-E"},
+    {"source": "C-E", "target": "I-SE"},
+    {"source": "I-SE", "target": "C-S"},
+    {"source": "C-S", "target": "I-SW"},
+    {"source": "I-SW", "target": "C-W"},
+    {"source": "C-W", "target": "I-NW"},
+    {"source": "C-N", "target": "C-COURT"},
+    {"source": "C-COURT", "target": "COURT"},
+    {"source": "C-N", "target": "R01"},
+    {"source": "C-N", "target": "R02"},
+    {"source": "C-E", "target": "R03"},
+    {"source": "C-E", "target": "R04"},
+    {"source": "C-S", "target": "R05"},
+    {"source": "C-S", "target": "R06"},
+    {"source": "C-E", "target": "LAB01"},
+    {"source": "C-S", "target": "LAB02"},
+    {"source": "C-W", "target": "FAC01"},
+    {"source": "C-N", "target": "STF01"},
+    {"source": "C-W", "target": "STO01"},
+    {"source": "C-COURT", "target": "COM01"},
+    {"source": "I-NW", "target": "EXIT-N"},
+    {"source": "I-SE", "target": "EXIT-S"}
+  ]
+}

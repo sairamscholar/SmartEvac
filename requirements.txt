@@ -1,0 +1,7 @@
+streamlit
+networkx
+plotly
+pandas
+scikit-learn
+paho-mqtt
+pytest
