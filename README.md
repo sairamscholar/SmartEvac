@@ -64,6 +64,33 @@ not add records. Use “Restore normal conditions” to apply fresh normal
 readings. All scenario values remain uncalibrated SIMULATED data, not hardware
 measurements.
 
+### Repeatable demonstration
+
+1. Select **SIMULATION**, then choose **Restore normal conditions**. Confirm
+   seven accepted readings, LOW/reliable sensor results, and an available
+   recommended route.
+2. Apply **Smoke increase in one classroom** and inspect the building and
+   intelligence tabs for the target classroom's MEDIUM result.
+3. Apply **High hazard in a laboratory**, then **High hazard in a corridor**.
+   The lab scenario should leave an alternative route; the corridor scenario
+   should show **NO SAFE ROUTE AVAILABLE**.
+4. Apply **One sensor missing or unavailable** and **One sensor producing
+   invalid readings** separately. In each, check the validation warning and
+   unavailable sensor state; rejected values are not stored.
+5. Apply **No safe route available** and verify the explicit route warning and
+   simulated indicator state.
+6. To demonstrate source separation, switch to **HARDWARE** and connect only
+   when a broker is intentionally available. Without live sensor publishers,
+   the dashboard reports unavailable hardware and does not fall back to
+   simulated values. Switch to **OFFLINE** to confirm hardware is not used.
+7. Return to **SIMULATION** and restore normal conditions before concluding.
+
+The simulation figures are demonstration inputs, not measurements. Applying
+one scenario appends readings to SQLite; selecting a different scenario
+supersedes them as the latest per-sensor readings. Historical rows remain in
+their source-specific history. The SQLite database is local runtime state, not
+part of the source deliverable.
+
 ## MQTT and hardware integration
 
 No teammate-provided ESP32 firmware, circuit/schematic, pin assignments, or
@@ -114,6 +141,11 @@ but no physical indicator or agreed output message contract was supplied, so
 the dashboard does not publish to an assumed device. A successful broker
 publish would not prove that an LED physically activated.
 
+Validation status: the software tests and Streamlit AppTest run locally, and
+the proposed MQTT receiver has been exercised against a local Mosquitto broker
+with synthetic messages. No ESP32 board, sensor, circuit, or LED was available
+for physical verification.
+
 SQLite tables are created automatically when the first reading or message event
 is recorded. Rejected-message logs retain only bounded metadata, not raw payloads.
 The database file is ignored by version control and is not included in the project.
@@ -123,8 +155,11 @@ HIGH-threshold signal, or two MEDIUM-threshold signals together, produce HIGH;
 one MEDIUM signal produces MEDIUM; otherwise readings classify LOW. Missing,
 invalid, or out-of-range environmental inputs classify HIGH as an unknown
 condition, not as confirmation of an observed hazard. These rules are not
-certified safety limits. The Isolation Forest uses a fixed seed and synthetic
-normal demonstration data; its anomaly result is not a sensor-fault diagnosis.
+certified safety limits. The demonstration thresholds are smoke 20/50, air
+quality 100/150, and temperature 30/40 for MEDIUM/HIGH respectively; two
+MEDIUM signals also produce HIGH. Values have no hardware calibration or
+validated units. The Isolation Forest uses a fixed seed and synthetic normal
+demonstration data; its anomaly result is not a sensor-fault diagnosis.
 Reliability separately checks validity, broad demonstration ranges, readings
 older than 120 seconds, and five identical readings at distinct timestamps.
 
@@ -181,6 +216,8 @@ python -m pytest
   duplicate/staleness reporting, and simulated/future MQTT indicator adapters.
 - `tests/`: focused tests for the foundational data, building, and routing code.
 
-The modules are kept in one Python application; MQTT readings use the same
-validated sensor-reading structure as simulation before entering intelligence
-and routing.
+Data flow: SIMULATION generator or MQTT receiver → shared validation and
+source-labelled SQLite storage → independent hazard, anomaly, and reliability
+assessments → hazard-aware route calculation → Streamlit visualization and
+simulated indicator state. The modules stay in one Python application, and
+both inputs use the same sensor-reading structure downstream.

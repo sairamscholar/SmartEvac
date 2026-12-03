@@ -411,6 +411,72 @@ def test_scenario_dashboard_renders_and_ingests_only_on_submission(tmp_path):
     assert rows_after_no_route == 21
 
 
+def test_database_unavailable_does_not_crash_dashboard_on_scenario_submit(tmp_path):
+    from pathlib import Path
+
+    from streamlit.testing.v1 import AppTest
+
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("occupied", encoding="utf-8")
+    dashboard = AppTest.from_file(
+        str(Path(__file__).resolve().parents[1] / "app.py"),
+        default_timeout=45,
+    )
+    dashboard.session_state["_smartevac_database_path"] = str(
+        blocker / "readings.sqlite3"
+    )
+
+    dashboard.run()
+    assert not dashboard.exception
+
+    next(
+        widget
+        for widget in dashboard.selectbox
+        if widget.key == "scenario_selection"
+    ).set_value("normal")
+    next(
+        widget
+        for widget in dashboard.button
+        if widget.label == "Apply selected scenario"
+    ).click().run()
+
+    assert not dashboard.exception
+    assert any(
+        "Could not apply the simulated scenario" in item.value
+        for item in dashboard.error
+    )
+    assert not any(
+        "Applied SIMULATED scenario" in item.value
+        for item in dashboard.success
+    )
+
+
+def test_scenario_label_clears_when_its_database_is_missing(tmp_path):
+    from pathlib import Path
+
+    from streamlit.testing.v1 import AppTest
+
+    dashboard = AppTest.from_file(
+        str(Path(__file__).resolve().parents[1] / "app.py"),
+        default_timeout=45,
+    )
+    dashboard.session_state["_smartevac_database_path"] = str(
+        tmp_path / "removed-database.sqlite3"
+    )
+    dashboard.session_state["active_scenario"] = "no_safe_route"
+    dashboard.session_state["scenario_unavailable_sensor_ids"] = ()
+    dashboard.session_state["scenario_rejected_readings"] = ()
+
+    dashboard.run()
+
+    assert not dashboard.exception
+    assert not any(
+        "Active scenario: SIMULATED" in item.value
+        for item in dashboard.caption
+    )
+    assert any("No scenario has been applied" in item.value for item in dashboard.info)
+
+
 def test_scenario_data_updates_hazard_and_route_outputs(tmp_path):
     from app import apply_simulated_scenario
 

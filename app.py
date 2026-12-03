@@ -1,5 +1,6 @@
 """Streamlit dashboard for the SmartEvac simulation prototype."""
 
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -532,6 +533,11 @@ def render_scenario_controls(
             )
         except ValueError as error:
             st.error(f"Could not apply the scenario: {error}")
+        except (OSError, sqlite3.Error) as error:
+            st.error(
+                "Could not apply the simulated scenario because the SQLite "
+                f"database is unavailable: {error}"
+            )
         else:
             unavailable_sensor_ids = result.unavailable_sensor_ids
             rejected_readings = result.rejected_readings
@@ -550,6 +556,13 @@ def render_scenario_controls(
             )
 
     active_scenario = st.session_state.get("active_scenario")
+    if active_scenario and not database_path.exists():
+        st.session_state.pop("active_scenario", None)
+        st.session_state.pop("scenario_unavailable_sensor_ids", None)
+        st.session_state.pop("scenario_rejected_readings", None)
+        active_scenario = None
+        unavailable_sensor_ids = ()
+        rejected_readings = ()
     if active_scenario:
         st.caption(f"Active scenario: SIMULATED — {SIMULATION_SCENARIOS[active_scenario]}")
     else:
@@ -682,16 +695,20 @@ def render_sensor_dashboard(
         ),
         key="sensor_history",
     )
-    history = get_sensor_history(
-        database_path,
-        selected_sensor,
-        sensor_registry=sensor_registry,
-        source=source,
-    )
-    if history:
-        st.dataframe(pd.DataFrame(history), hide_index=True, width="stretch")
+    try:
+        history = get_sensor_history(
+            database_path,
+            selected_sensor,
+            sensor_registry=sensor_registry,
+            source=source,
+        )
+    except (OSError, sqlite3.Error) as error:
+        st.error(f"Could not load sensor history from SQLite: {error}")
     else:
-        st.info("No valid historical readings are stored for this sensor yet.")
+        if history:
+            st.dataframe(pd.DataFrame(history), hide_index=True, width="stretch")
+        else:
+            st.info("No valid historical readings are stored for this sensor yet.")
 
 
 @st.cache_resource
@@ -786,11 +803,34 @@ def render_operating_mode_controls(
     st.caption("Use Refresh hardware status to display newly received MQTT messages.")
     if snapshot.last_error:
         st.caption(f"MQTT detail: {snapshot.last_error}")
-    for event in get_sensor_message_events(
-        database_path,
-        source="HARDWARE",
-        limit=5,
-    ):
+    try:
+        message_events = get_sensor_message_events(
+            database_path,
+            source="HARDWARE",
+            limit=5,
+        )
+    except (OSError, sqlite3.Error) as error:
+        st.error(f"Could not load MQTT event log from SQLite: {error}")
+        message_events = [
+            {
+                "sensor_id": event.sensor_id,
+                "status": event.status,
+                "received_at": event.received_at,
+                "detail": event.detail,
+            }
+            for event in snapshot.recent_messages[-5:]
+        ]
+    if not message_events and snapshot.recent_messages:
+        message_events = [
+            {
+                "sensor_id": event.sensor_id,
+                "status": event.status,
+                "received_at": event.received_at,
+                "detail": event.detail,
+            }
+            for event in snapshot.recent_messages[-5:]
+        ]
+    for event in message_events:
         if event["status"] == "REJECTED":
             st.error(
                 f"Rejected MQTT message from "
@@ -1023,47 +1063,72 @@ def main() -> None:
             if communication_status.get(sensor_id)
             not in {"LIVE", "DUPLICATE"}
         )
-        rejected_readings = tuple(
-            (str(event["sensor_id"] or "Unknown sensor"), str(event["detail"]))
-            for event in get_sensor_message_events(
+        try:
+            message_events = get_sensor_message_events(
                 database_path,
                 source="HARDWARE",
                 limit=50,
             )
+        except (OSError, sqlite3.Error) as error:
+            st.error(f"Could not load MQTT event log from SQLite: {error}")
+            message_events = [
+                {
+                    "sensor_id": event.sensor_id,
+                    "status": event.status,
+                    "detail": event.detail,
+                }
+                for event in (
+                    receiver_snapshot.recent_messages
+                    if receiver_snapshot is not None
+                    else ()
+                )
+            ]
+        rejected_readings = tuple(
+            (str(event["sensor_id"] or "Unknown sensor"), str(event["detail"]))
+            for event in message_events
             if event["status"] == "REJECTED"
         )
 
     st.write(f"Operating mode: **{mode}**")
-    stored_readings = get_latest_sensor_readings(database_path, source=source)
-    if mode == "SIMULATION":
-        current_readings = effective_readings_for_intelligence(
-            stored_readings,
-            unavailable_sensor_ids,
+    try:
+        stored_readings = get_latest_sensor_readings(database_path, source=source)
+        if mode == "SIMULATION":
+            current_readings = effective_readings_for_intelligence(
+                stored_readings,
+                unavailable_sensor_ids,
+            )
+        else:
+            active_hardware_sensors = {
+                sensor_id
+                for sensor_id, status in communication_status.items()
+                if status in {"LIVE", "DUPLICATE"}
+            }
+            current_readings = {
+                sensor_id: reading
+                for sensor_id, reading in stored_readings.items()
+                if sensor_id in active_hardware_sensors
+            }
+        history_by_sensor: dict[str, list[dict[str, object]]] = {}
+        for sensor_id in sensor_registry:
+            history = get_sensor_history(
+                database_path,
+                sensor_id,
+                sensor_registry=sensor_registry,
+                limit=FROZEN_READING_REPEAT_COUNT,
+                source=source,
+            )
+            current = current_readings.get(sensor_id)
+            if history and current is not None and history[-1] == current:
+                history = history[:-1]
+            history_by_sensor[sensor_id] = history
+    except (OSError, sqlite3.Error) as error:
+        st.error(
+            "SQLite is unavailable. No stored readings are treated as current; "
+            f"monitored locations will be treated as unknown. Details: {error}"
         )
-    else:
-        active_hardware_sensors = {
-            sensor_id
-            for sensor_id, status in communication_status.items()
-            if status in {"LIVE", "DUPLICATE"}
-        }
-        current_readings = {
-            sensor_id: reading
-            for sensor_id, reading in stored_readings.items()
-            if sensor_id in active_hardware_sensors
-        }
-    history_by_sensor: dict[str, list[dict[str, object]]] = {}
-    for sensor_id in sensor_registry:
-        history = get_sensor_history(
-            database_path,
-            sensor_id,
-            sensor_registry=sensor_registry,
-            limit=FROZEN_READING_REPEAT_COUNT,
-            source=source,
-        )
-        current = current_readings.get(sensor_id)
-        if history and current is not None and history[-1] == current:
-            history = history[:-1]
-        history_by_sensor[sensor_id] = history
+        stored_readings = {}
+        current_readings = {}
+        history_by_sensor = {}
     intelligence_outputs = build_intelligence_outputs(
         sensor_registry,
         current_readings,

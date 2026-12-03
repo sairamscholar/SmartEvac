@@ -141,6 +141,11 @@ def test_valid_mqtt_message_is_mapped_and_ingested_as_hardware(tmp_path):
             _payload_without_smoke(),
             "Missing required fields: smoke",
         ),
+        (
+            "smartevac/test/sensors/S01/reading",
+            _payload(timestamp="not-a-timestamp"),
+            "valid ISO-8601",
+        ),
     ],
 )
 def test_invalid_mqtt_messages_are_reported_without_storage(
@@ -400,6 +405,23 @@ def test_broker_unavailable_is_reported_without_raising(tmp_path):
     assert snapshot.last_error == "connection refused"
 
 
+def test_database_write_failure_is_reported_and_not_marked_live(tmp_path):
+    database_blocker = tmp_path / "not-a-directory"
+    database_blocker.write_text("occupied", encoding="utf-8")
+    client = FakeMqttClient()
+    receiver = _receiver(database_blocker / "readings.sqlite3", client)
+    receiver.start()
+    client.connect()
+
+    client.send("smartevac/test/sensors/S01/reading", _payload())
+
+    snapshot = receiver.snapshot()
+    assert snapshot.sensor_status["S01"] == "INGESTION ERROR"
+    assert snapshot.recent_messages[-1].status == "REJECTED"
+    assert "Could not persist MQTT reading" in snapshot.recent_messages[-1].detail
+    assert "Could not persist MQTT message event" in snapshot.last_error
+
+
 def test_streamlit_hardware_mode_renders_when_broker_is_unavailable(
     tmp_path,
     monkeypatch,
@@ -420,8 +442,14 @@ def test_streamlit_hardware_mode_renders_when_broker_is_unavailable(
     dashboard.session_state["_smartevac_database_path"] = str(
         tmp_path / "dashboard.sqlite3"
     )
-    dashboard.session_state["operating_mode"] = "HARDWARE"
     dashboard.run()
+    assert not dashboard.exception
+
+    next(
+        widget
+        for widget in dashboard.selectbox
+        if widget.key == "operating_mode"
+    ).set_value("HARDWARE").run()
     assert not dashboard.exception
     assert any("not connected" in item.value.lower() for item in dashboard.warning)
 
@@ -441,3 +469,57 @@ def test_streamlit_hardware_mode_renders_when_broker_is_unavailable(
 
     assert not dashboard.exception
     assert any("OFFLINE mode" in item.value for item in dashboard.warning)
+    next(
+        widget
+        for widget in dashboard.selectbox
+        if widget.key == "operating_mode"
+    ).set_value("SIMULATION").run()
+
+    assert not dashboard.exception
+    assert any("SIMULATED" in item.value for item in dashboard.caption)
+
+
+def test_streamlit_hardware_mode_handles_unavailable_database(
+    tmp_path,
+    monkeypatch,
+):
+    from pathlib import Path
+
+    from streamlit.testing.v1 import AppTest
+
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("occupied", encoding="utf-8")
+
+    def failed_database_start(receiver):
+        receiver._connection_status = "OFFLINE"
+        message = SimpleNamespace(
+            topic="smartevac/sensors/S01/reading",
+            payload=_payload(),
+        )
+        receiver._on_message(receiver._client, None, message)
+        return False
+
+    monkeypatch.setattr(MqttSensorReceiver, "start", failed_database_start)
+    dashboard = AppTest.from_file(
+        str(Path(__file__).resolve().parents[1] / "app.py"),
+        default_timeout=45,
+    )
+    dashboard.session_state["_smartevac_database_path"] = str(
+        blocker / "readings.sqlite3"
+    )
+    dashboard.session_state["operating_mode"] = "HARDWARE"
+    dashboard.run()
+    assert not dashboard.exception
+
+    next(
+        widget
+        for widget in dashboard.button
+        if widget.key == "mqtt_connect"
+    ).click().run()
+
+    assert not dashboard.exception
+    assert any(
+        "Could not persist MQTT reading" in item.value
+        for item in dashboard.error
+    )
+    assert any("Could not persist MQTT message event" in item.value for item in dashboard.caption)

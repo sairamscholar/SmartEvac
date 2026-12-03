@@ -434,6 +434,8 @@ class MqttSensorReceiver:
                 self._sensor_last_received[sensor_id] = received_at
                 self._sensor_states[sensor_id] = state
             self._events.append(event)
+            if status == "REJECTED":
+                self._last_error = detail
         try:
             record_sensor_message_event(
                 self.database_path,
@@ -445,7 +447,12 @@ class MqttSensorReceiver:
             )
         except (OSError, sqlite3.Error, ValueError) as error:
             with self._lock:
-                self._last_error = f"Could not persist MQTT message event: {error}"
+                persistence_error = f"Could not persist MQTT message event: {error}"
+                self._last_error = (
+                    f"{detail}; {persistence_error}"
+                    if status == "REJECTED"
+                    else persistence_error
+                )
 
 
 def parse_mqtt_sensor_message(
