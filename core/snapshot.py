@@ -290,17 +290,24 @@ def simulation_report_pdf(snapshot: DashboardSnapshot) -> bytes:
             f"Rel={out.sensor_reliability.status}, Anomaly={out.anomaly_status}"
         )
     lines.extend(["", "4. MULTI-ROOM ROUTE OVERVIEW"])
-    for mr in snapshot.multi_room_routes[:16]:
+    for mr in snapshot.multi_room_routes:
         desc = (
             f"{mr.selected_exit} (cost {mr.total_cost:.1f})"
             if mr.available and mr.total_cost is not None
             else "No eligible exit"
         )
         lines.append(f"- {mr.start_location}: {mr.route_status} -> {desc}")
+    if snapshot.incident_events:
+        lines.extend(["", "5. RECENT INCIDENT / ACTIVITY EVENTS"])
+        for ev in snapshot.incident_events[-10:]:
+            lines.append(
+                f"- [{ev.get('Timestamp', '')}] {ev.get('Severity', 'INFO')} "
+                f"{ev.get('Affected', '')}: {ev.get('Description', '')}"
+            )
     lines.extend(
         [
             "",
-            "5. EXPERIMENTAL LIMITATIONS",
+            "6. EXPERIMENTAL LIMITATIONS",
             "- Academic proof of concept only; synthetic training data & uncalibrated units.",
             "- Not for directing real-world emergency evacuations.",
         ]
@@ -308,11 +315,21 @@ def simulation_report_pdf(snapshot: DashboardSnapshot) -> bytes:
     return _render_ascii_pdf(lines)
 
 
+def _normalize_pdf_text(text: str) -> str:
+    """Replace common Unicode punctuation with clean ASCII equivalents before Latin-1 PDF output."""
+    return (
+        text.replace("\u2014", "-")
+        .replace("\u2013", "-")
+        .replace("\u2192", "->")
+        .replace("\u00b7", "|")
+    )
+
+
 def _render_ascii_pdf(lines: Sequence[str], lines_per_page: int = 48) -> bytes:
     """Encode wrapped ASCII lines into a valid multi-page %PDF-1.4 document."""
     wrapped: list[str] = []
     for raw in lines:
-        safe = raw.encode("latin-1", "replace").decode("latin-1")
+        safe = _normalize_pdf_text(raw).encode("latin-1", "replace").decode("latin-1")
         if len(safe) <= 88:
             wrapped.append(safe)
         else:

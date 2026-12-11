@@ -2,6 +2,7 @@
 
 import html
 import math
+import os
 import sqlite3
 import uuid
 from collections.abc import Mapping
@@ -17,11 +18,13 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from config import (
+    ALLOW_PUBLIC_HARDWARE_CONTROLS,
     APP_TITLE,
     BUILDING_CONFIG_PATH,
     DATABASE_PATH,
     FROZEN_READING_REPEAT_COUNT,
     HAZARD_THRESHOLDS,
+    SENSOR_STALE_AFTER_SECONDS,
 )
 from core.building import (
     ROOM_TYPES,
@@ -814,6 +817,8 @@ def _node_text_position(graph: nx.Graph, node_id: str) -> str:
     if node_type == "exit":
         return "top center" if coords["y"] >= 80 else "bottom center"
     if node_type in ROOM_TYPES:
+        if coords["x"] <= 15 and coords["y"] > 50:
+            return "bottom center"
         if coords["y"] >= 85:
             return "top center"
         if coords["y"] <= 15:
@@ -1210,9 +1215,9 @@ def create_floor_plan_figure(
                 mode="markers",
                 marker={
                     "symbol": "circle-open",
-                    "size": 24,
+                    "size": 20,
                     "color": palette["map_route"],
-                    "line": {"width": 2.5, "color": palette["map_route"]},
+                    "line": {"width": 2, "color": palette["map_route"]},
                 },
                 name="Start location",
                 hovertemplate=f"Origin: {route_result.start_location}<extra></extra>",
@@ -1232,9 +1237,9 @@ def create_floor_plan_figure(
                 mode="markers",
                 marker={
                     "symbol": "diamond-open",
-                    "size": 25,
+                    "size": 21,
                     "color": palette["safe"],
-                    "line": {"width": 2.5, "color": palette["safe"]},
+                    "line": {"width": 2, "color": palette["safe"]},
                 },
                 name="Selected exit",
                 hovertemplate=f"Selected Exit: {route_result.selected_exit}<extra></extra>",
@@ -1345,12 +1350,19 @@ def create_floor_plan_figure(
     for node_id, metadata in graph.nodes(data=True):
         if metadata["type"] == "courtyard":
             court = metadata["coordinates"]
+            words = str(metadata["name"]).upper().split()
+            court_text = (
+                " ".join(words[:-1]) + "<br>" + words[-1]
+                if len(words) >= 2 and len(str(metadata["name"])) > 14
+                else str(metadata["name"]).upper()
+            )
             figure.add_annotation(
                 x=court["x"],
                 y=court["y"] - 8,
-                text="<br>".join(str(metadata["name"]).upper().split()) if len(str(metadata["name"])) > 14 else str(metadata["name"]).upper(),
+                yanchor="middle",
+                text=court_text,
                 showarrow=False,
-                font={"size": 9, "color": palette["map_courtyard_text"]},
+                font={"size": 8.5, "color": palette["map_courtyard_text"]},
             )
     figure.update_layout(
         height=700,
@@ -1829,6 +1841,35 @@ def get_mqtt_receiver(
     )
 
 
+@st.fragment(run_every="4s")
+def _hardware_live_poll_fragment(receiver: MqttSensorReceiver) -> None:
+    """Poll MQTT receiver snapshot every 4s in HARDWARE mode only; trigger full rerun only on state delta."""
+    snap = receiver.snapshot()
+    stale_bucket = False
+    if snap.last_message_received_at:
+        try:
+            age_s = (
+                datetime.now(timezone.utc)
+                - datetime.fromisoformat(snap.last_message_received_at).astimezone(timezone.utc)
+            ).total_seconds()
+            stale_bucket = age_s > SENSOR_STALE_AFTER_SECONDS
+        except ValueError:
+            pass
+    poll_sig = (
+        snap.connected,
+        snap.connection_status,
+        snap.accepted_count,
+        snap.duplicate_count,
+        snap.rejected_count,
+        snap.last_message_received_at,
+        stale_bucket,
+    )
+    prev = st.session_state.get("_hw_poll_sig")
+    st.session_state["_hw_poll_sig"] = poll_sig
+    if prev is not None and prev != poll_sig:
+        st.rerun(scope="app")
+
+
 def render_operating_mode_controls(
     database_path: Path,
     sensor_registry: Mapping[str, str],
@@ -1867,29 +1908,44 @@ def render_operating_mode_controls(
         )
         return mode, None
 
+    allow_hw = ALLOW_PUBLIC_HARDWARE_CONTROLS and (
+        os.getenv("SMARTEVAC_ALLOW_PUBLIC_HARDWARE_CONTROLS", "true").strip().lower()
+        not in {"0", "false", "no", "off"}
+    )
     assert receiver is not None
     connect_column, disconnect_column, refresh_column = st.columns(3)
     connect_clicked = connect_column.button(
         "Connect / reconnect to MQTT",
         key="mqtt_connect",
+        disabled=not allow_hw,
     )
     disconnect_clicked = disconnect_column.button(
         "Disconnect MQTT",
         key="mqtt_disconnect",
+        disabled=not allow_hw,
     )
     refresh_column.button("Refresh hardware status", key="mqtt_refresh")
-    if connect_clicked:
+    if not allow_hw:
+        st.info("Hardware MQTT connect/disconnect controls are locked by deployment configuration (`SMARTEVAC_ALLOW_PUBLIC_HARDWARE_CONTROLS=false`).")
+    if connect_clicked and allow_hw:
         started = receiver.start()
         st.session_state["_smartevac_mqtt_active"] = started
         if not started:
             st.warning("MQTT is unavailable; hardware readings remain unavailable.")
-    if disconnect_clicked:
+    if disconnect_clicked and allow_hw:
         receiver.stop()
         st.session_state["_smartevac_mqtt_active"] = False
 
     snapshot = receiver.snapshot()
     if snapshot.connected:
         st.success("MQTT connected; accepting HARDWARE messages only.")
+        auto_poll = st.checkbox(
+            "Auto-refresh live MQTT telemetry (4s)",
+            value=True,
+            key="hardware_auto_refresh",
+        )
+        if auto_poll:
+            _hardware_live_poll_fragment(receiver)
     else:
         st.warning(
             "MQTT is not connected. No live hardware readings are arriving; "
@@ -3272,8 +3328,8 @@ def render_environmental_monitoring(
                     "font": {"size": 13, "color": palette["text"]},
                 },
                 barmode="group",
-                height=370,
-                margin={"l": 56, "r": 18, "t": 54, "b": 108},
+                height=390,
+                margin={"l": 56, "r": 18, "t": 54, "b": 122},
                 plot_bgcolor=palette["background"],
                 paper_bgcolor=palette["surface"],
                 font={"color": palette["text"], "size": 11, "family": "Inter, Segoe UI, system-ui, sans-serif"},
@@ -3292,7 +3348,7 @@ def render_environmental_monitoring(
                 legend={
                     "orientation": "h",
                     "yanchor": "top",
-                    "y": -0.26,
+                    "y": -0.34,
                     "xanchor": "left",
                     "x": 0,
                     "font": {"size": 10},

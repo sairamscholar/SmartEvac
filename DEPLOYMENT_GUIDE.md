@@ -5,39 +5,34 @@
 ```powershell
 git clone <repository-url>
 cd SmartEvac
-py -m venv .venv
+py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-On first launch, `core/data.py` initializes `data/smartevac.sqlite3` automatically (migrating `session_id` and `source` schema columns if an older database is present).
+On first launch, `core/data.py` initializes `data/smartevac.sqlite3` cleanly (automatically migrating `source` and `session_id` columns if upgrading an older DB).
 
 ---
 
-## 2. Streamlit Community Cloud Configuration
+## 2. Streamlit Community Cloud Configuration (Critical Python 3.14 Note)
 
-Verify the following settings before deploying `app.py`:
+> **IMPORTANT:** Streamlit Community Cloud ignores `runtime.txt` and `.python-version` files. You **must** choose **Python 3.14** inside the Streamlit Community Cloud deployment UI (`Advanced settings... -> Python version`). Using Python 3.12 or 3.13 with a serialized `scikit-learn==1.9.1` model mismatch triggers `Member1AnomalyDetector`'s safe fallback (`FALLBACK` status) rather than `PRIMARY` inference.
 
 1. **Main file path**: `app.py`
-2. **Python version**: Set **Python `3.14`** (must match `scikit-learn==1.9.1` binary wheel built with `ai_models/member1_anomaly/model/isolation_forest.joblib` — verify `.python-version` / Community Cloud Python selector is `3.14`!).
-3. **Dependencies**: Managed strictly by pinned `requirements.txt`:
-   - `streamlit==1.68.0`
-   - `networkx==3.7`
-   - `plotly==7.2.0`
-   - `pandas==3.1.2`
-   - `numpy==2.5.5`
-   - `scikit-learn==1.9.1`
-   - `joblib==1.6.0`
-   - `paho-mqtt==2.2.0`
-   - `pytest==9.2.0`
-4. **Repository Hygiene**: Do **not** commit local SQLite databases (`data/*.sqlite3`), `.venv/`, `.env`, or `.streamlit/secrets.toml` (already ignored in `.gitignore`).
-5. **Runtime Environment / Secrets (Optional for MQTT Hardware Testing)**:
-   Configure via Streamlit Cloud Secrets (`SMARTEVAC_MQTT_HOST`, `SMARTEVAC_MQTT_PORT`, `SMARTEVAC_MQTT_USERNAME`, `SMARTEVAC_MQTT_PASSWORD`, `SMARTEVAC_MQTT_SENSOR_TOPIC`, `SMARTEVAC_MQTT_INDICATOR_TOPIC`) only if connecting an authorized broker. Keep Simulation as the default public demonstration mode.
+2. **Python version (Advanced settings)**: **`3.14`** (supported on Community Cloud and verified reproducibly in a clean Python `3.14.6` virtual environment).
+3. **Pinned Dependencies (`requirements.txt`)**:
+   - `streamlit==1.68.0`, `networkx==3.7`, `plotly==7.2.0`, `pandas==3.1.2`, `numpy==2.5.5`, `scikit-learn==1.9.1`, `joblib==1.6.0`, `paho-mqtt==2.2.0`, `pytest==9.2.0`
+4. **Security & Secrets Hygiene**:
+   - Recommended public Cloud secret/env setting to lock down unauthenticated MQTT connect/disconnect controls:
+     ```toml
+     SMARTEVAC_ALLOW_PUBLIC_HARDWARE_CONTROLS = "false"
+     ```
+   - Never commit `data/*.sqlite3`, `.env`, `.venv/`, or `.streamlit/secrets.toml` (all ignored in `.gitignore`).
+   - If wiring an authenticated remote MQTT broker over TLS (`8883`), `core/hardware.py` enables `tls_set()` automatically when `SMARTEVAC_MQTT_PORT = "8883"`.
 
 ---
 
-## 3. Production & Public Demo Guidance
+## 3. Public Demonstration & Release Promotion
 
-- **Multi-User Isolation**: Encourage public Cloud visitors to click **Initialize Demonstration (isolated fresh session)** so each browser session writes and reads under its own `session_id` without interfering with other active users or legacy unscoped records.
-- **Storage Durability**: Streamlit Community Cloud restarts reset ephemeral local SQLite storage; configure an external managed database before any long-term field deployment.
-- **Promotion Gate**: Keep production branch (`master`) protected by backup tag (`backup/pre-autonomous-baseline`); merge `feat/autonomous-qa-release` and push only after explicit team/project lead approval.
+- Public visitors should click **Initialize Demonstration (isolated fresh session)** so concurrent browsers maintain isolated `session_id`-scoped SIMULATION telemetry without polluting one another or erasing historical database logs.
+- Keep `master` protected by tag `backup/pre-autonomous-baseline`; merge `feat/autonomous-qa-release` and push only after explicit project lead sign-off.

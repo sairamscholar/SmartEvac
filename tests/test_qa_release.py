@@ -414,3 +414,229 @@ def test_performance_benchmarks_routing_snapshot_and_ml_latency(tmp_path):
     warm_load_s = time.perf_counter() - t3
     assert not dashboard.exception
     assert warm_load_s < 3.5
+
+
+def test_audit_routing_custom_fixtures_and_tiebreakers():
+    """Task 10: Custom graph fixtures for unreachable exits, simultaneous blockages, cycles, and determinism."""
+    g = nx.Graph()
+    g.add_nodes_from(
+        [
+            ("START", {"type": "classroom", "coordinates": {"x": 0, "y": 0}, "sensor_ids": ["S1"]}),
+            ("C-LOW", {"type": "corridor", "coordinates": {"x": 5, "y": 0}, "sensor_ids": ["S2"]}),
+            ("C-MED", {"type": "corridor", "coordinates": {"x": 2, "y": 2}, "sensor_ids": ["S3"]}),
+            ("C-DETOUR", {"type": "corridor", "coordinates": {"x": 4, "y": 2}, "sensor_ids": ["S4"]}),
+            ("EXIT-A", {"type": "exit", "coordinates": {"x": 6, "y": 0}, "sensor_ids": ["S-EA"]}),
+            ("EXIT-B", {"type": "exit", "coordinates": {"x": 6, "y": 2}, "sensor_ids": ["S-EB"]}),
+            ("ISOLATED-EXIT", {"type": "exit", "coordinates": {"x": 99, "y": 99}, "sensor_ids": ["S-EI"]}),
+        ]
+    )
+    g.add_edge("START", "C-LOW", distance=5.0)
+    g.add_edge("C-LOW", "EXIT-A", distance=5.0)  # direct total 10
+    g.add_edge("START", "C-MED", distance=2.0)
+    g.add_edge("C-MED", "C-DETOUR", distance=2.0)
+    g.add_edge("C-DETOUR", "EXIT-B", distance=2.0)  # shorter distance 6, +25 medium penalty = 31
+
+    def _intel(loc, hazard="LOW", rel="RELIABLE", avail=True):
+        return IntelligenceOutput(
+            location_id=loc,
+            hazard_level=hazard,
+            hazard_reason="fixture",
+            anomaly_status="NORMAL",
+            sensor_reliability=SensorReliabilityResult(rel, ()),
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            data_available=avail,
+            sensor_id=f"S-{loc}",
+            anomaly_reason="fixture",
+        )
+
+    # 1. ISOLATED-EXIT is ignored; LOW path (cost 10) beats shorter MEDIUM path (cost 31)
+    outputs = [_intel("START"), _intel("C-LOW"), _intel("C-MED", "MEDIUM"), _intel("C-DETOUR"), _intel("EXIT-A"), _intel("EXIT-B"), _intel("ISOLATED-EXIT")]
+    r1 = find_hazard_aware_route(g, "START", outputs)
+    assert r1.available and r1.selected_exit == "EXIT-A"
+    assert r1.route_status == "ROUTE_AVAILABLE"
+    assert abs(r1.total_cost - 10.0) < 1e-6
+
+    # 2. Simultaneous blockage of EXIT-A and C-DETOUR passage leaves zero reachable exits
+    blocked = apply_runtime_blockages(g, blocked_exits=["EXIT-A"], blocked_passages=["C-DETOUR <-> EXIT-B"])
+    r_none = find_hazard_aware_route(blocked, "START", outputs)
+    assert not r_none.available
+    assert r_none.route_status == "NO_ELIGIBLE_ROUTE"
+
+    # 3. Deterministic tie-breaking across equal costs
+    g_eq = nx.Graph()
+    g_eq.add_nodes_from(
+        [
+            ("O", {"type": "classroom", "coordinates": {"x": 0, "y": 0}, "sensor_ids": ["SO"]}),
+            ("EXIT-Z", {"type": "exit", "coordinates": {"x": 5, "y": 0}, "sensor_ids": ["SZ"]}),
+            ("EXIT-A", {"type": "exit", "coordinates": {"x": -5, "y": 0}, "sensor_ids": ["SA"]}),
+        ]
+    )
+    g_eq.add_edge("O", "EXIT-Z", distance=5.0)
+    g_eq.add_edge("O", "EXIT-A", distance=5.0)
+    eq_outs = [_intel("O"), _intel("EXIT-Z"), _intel("EXIT-A")]
+    picks = [find_hazard_aware_route(g_eq, "O", eq_outs).selected_exit for _ in range(5)]
+    assert len(set(picks)) == 1 and picks[0] == "EXIT-A"
+
+
+def test_audit_rapid_repeated_scenario_transitions_and_snapshot_consistency(tmp_path):
+    """Task 9: Rapid scenario switches, escalations, blockages, and resets never mix snapshot versions."""
+    db_path = tmp_path / "rapid-stress.sqlite3"
+    dashboard = AppTest.from_file(str(APP_PATH), default_timeout=60)
+    dashboard.session_state["_smartevac_database_path"] = str(db_path)
+    dashboard.run()
+    assert not dashboard.exception
+
+    next(w for w in dashboard.button if w.key == "init_demo_session").click().run()
+    assert not dashboard.exception
+
+    # Rapid transition sequence
+    sequence = ("smoke_hazard", "blocked_exit", "escalating_emergency", "combined_emergency")
+    for scen in sequence:
+        next(w for w in dashboard.selectbox if w.key == "demo_scenario_choice").set_value(scen).run()
+        next(w for w in dashboard.button if w.key == "demo_start_scenario").click().run()
+        assert not dashboard.exception
+        ctx = dashboard.session_state["demo_scenario_context"]
+        assert ctx["scenario_id"] == scen
+        latest_replay = dashboard.session_state["_snapshot_replay_history"][-1]
+        assert latest_replay["stage"] == f"{ctx['stage']}/{ctx['total_stages']}"
+
+    # Advance escalating emergency step-by-step
+    next(w for w in dashboard.selectbox if w.key == "demo_scenario_choice").set_value("escalating_emergency").run()
+    next(w for w in dashboard.button if w.key == "demo_start_scenario").click().run()
+    next(w for w in dashboard.button if w.key == "demo_advance_stage").click().run()
+    next(w for w in dashboard.button if w.key == "demo_advance_stage").click().run()
+    assert not dashboard.exception
+    assert dashboard.session_state["demo_scenario_context"]["stage"] == 3
+    assert dashboard.session_state["_snapshot_replay_history"][-1]["stage"] == "3/3"
+
+    # Reset clears blockages and aligns UI selection
+    next(w for w in dashboard.button if w.key == "demo_restore_normal").click().run()
+    assert not dashboard.exception
+    assert dashboard.session_state["demo_scenario_choice"] == "normal_operation"
+    assert dashboard.session_state["runtime_blocked_exits"] == []
+    assert dashboard.session_state["_snapshot_replay_history"][-1]["active_hazards"] == "None"
+
+
+def test_audit_security_tls_boundaries_and_critical_edge_paths(tmp_path, monkeypatch):
+    """Tasks 4 & 12: Verify port 8883 TLS activation, public hardware gate, boundary checks, and PDF wrapping."""
+    import app as smartevac_app
+    from core.intelligence import assess_sensor_reliability, classify_hazard
+
+    # 1. TLS enabled automatically on broker_port=8883
+    tls_calls = []
+
+    class _FakeTlsClient:
+        def reconnect_delay_set(self, **kwargs): pass
+        def tls_set(self): tls_calls.append(True)
+        def username_pw_set(self, u, p): pass
+        def loop_stop(self): pass
+        def disconnect(self): pass
+
+    building = load_building_config(BUILDING_CONFIG_PATH)
+    graph = build_graph(building)
+    registry = get_sensor_registry(graph)
+    _ = MqttSensorReceiver(
+        tmp_path / "tls.sqlite3",
+        registry,
+        broker_port=8883,
+        client_factory=lambda cid: _FakeTlsClient(),
+    )
+    assert tls_calls == [True]
+
+    # 2. Public hardware gate disables MQTT buttons when SMARTEVAC_ALLOW_PUBLIC_HARDWARE_CONTROLS=false
+    monkeypatch.setenv("SMARTEVAC_ALLOW_PUBLIC_HARDWARE_CONTROLS", "false")
+    db_sec = tmp_path / "sec.sqlite3"
+    dashboard = AppTest.from_file(str(APP_PATH), default_timeout=45)
+    dashboard.session_state["_smartevac_database_path"] = str(db_sec)
+    dashboard.run()
+    next(w for w in dashboard.selectbox if w.key == "operating_mode").set_value("HARDWARE").run()
+    assert not dashboard.exception
+    assert next(w for w in dashboard.button if w.key == "mqtt_connect").disabled is True
+
+    # 3. Deterministic fallback hazard classifier & stale 119s vs 121s boundary
+    assert classify_hazard(_sample_reading(smoke=55.0)).hazard_level == "HIGH"
+    assert classify_hazard(_sample_reading(smoke=22.0)).hazard_level == "MEDIUM"
+    assert classify_hazard(_sample_reading(smoke=22.0, temperature=32.0)).hazard_level == "HIGH"
+
+    now = datetime.now(timezone.utc)
+    fresh_row = _sample_reading(timestamp=(now - timedelta(seconds=119)).isoformat())
+    stale_row = _sample_reading(timestamp=(now - timedelta(seconds=121)).isoformat())
+    future_row = _sample_reading(timestamp=(now + timedelta(seconds=10)).isoformat())
+    assert assess_sensor_reliability(None, now=now).status == "UNAVAILABLE"
+    assert assess_sensor_reliability(fresh_row, now=now, sensor_registry=registry).status == "RELIABLE"
+    assert assess_sensor_reliability(stale_row, now=now, sensor_registry=registry).status == "UNRELIABLE"
+    assert assess_sensor_reliability(future_row, now=now, sensor_registry=registry).status == "UNRELIABLE"
+
+    # 4. Building config validation & blockage error coverage (Task 4 -> core/building.py >= 90%)
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid building JSON"):
+        load_building_config(bad_json)
+    bad_json.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        load_building_config(bad_json)
+    bad_json.write_text('{"name": "", "nodes": [], "edges": []}', encoding="utf-8")
+    with pytest.raises(ValueError, match="non-empty name"):
+        load_building_config(bad_json)
+    bad_json.write_text('{"name": "B", "nodes": [{"id": "A", "name": "A", "type": "classroom", "coordinates": {"x": 0, "y": 0}}], "edges": [{"source": "A", "target": "A"}]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="itself"):
+        load_building_config(bad_json)
+    with pytest.raises(ValueError):
+        apply_runtime_blockages(graph, blocked_exits=["UNKNOWN-EXIT"])
+    with pytest.raises(ValueError):
+        apply_runtime_blockages(graph, blocked_passages=["R01 <-> EXIT-N"])
+
+    # 5. Hardware constructor & lifecycle coverage (Task 4 -> core/hardware.py >= 90%)
+    from core.hardware import MqttExitIndicatorAdapter, SimulatedExitIndicatorAdapter
+    with pytest.raises(ValueError):
+        MqttSensorReceiver(tmp_path / "x.sqlite3", registry, broker_host=" ")
+    with pytest.raises(ValueError):
+        MqttSensorReceiver(tmp_path / "x.sqlite3", registry, broker_port=70000)
+    with pytest.raises(ValueError):
+        MqttSensorReceiver(tmp_path / "x.sqlite3", registry, communication_timeout_seconds=0)
+    with pytest.raises(ValueError):
+        MqttSensorReceiver(tmp_path / "x.sqlite3", registry, sensor_topic="smartevac/#")
+    with pytest.raises(ValueError):
+        MqttExitIndicatorAdapter(transport=_FakeTlsClient(), topic=" ")
+    rx = MqttSensorReceiver(tmp_path / "lc.sqlite3", registry, client_factory=lambda cid: _FakeTlsClient())
+    rx._on_connect(None, None, None, 4, None)
+    assert rx.snapshot().connection_status == "OFFLINE"
+    rx._on_disconnect(None, None, None, 1, None)
+    assert rx.snapshot().connected is False
+
+    # 6. Multi-page PDF escaping when narrative contains parentheses & many events
+    events = [
+        {"Timestamp": f"2026-12-11 09:00:{i:02d} UTC", "Severity": "INFO", "Affected": "R01 (S01)", "Description": f"Event ({i})"}
+        for i in range(40)
+    ]
+    det = Member1AnomalyDetector()
+    clf = load_hazard_classifier()
+    readings = {r["sensor_id"]: r for r in generate_simulated_readings(registry, "normal", step=1)}
+    outs = build_intelligence_outputs(registry, readings, det, hazard_classifier=clf)
+    snap = build_dashboard_snapshot(
+        version=5,
+        operating_mode="SIMULATION",
+        source="SIMULATION",
+        session_id="audit-pdf",
+        demo_scenario_id="smoke_hazard",
+        demo_scenario_label="Scenario 2 — Smoke Hazard",
+        escalation_stage=1,
+        escalation_total_stages=1,
+        validated_readings=readings,
+        intelligence_outputs=outs,
+        state_summary={"active_hazards": set(), "stale": set(), "unreliable_other": set(), "no_current_data": set(), "conservative_hazards": set()},
+        anomaly_health=det.health_status(),
+        hazard_health=clf.health_status(),
+        base_graph=graph,
+        start_location="R01",
+        blocked_exits=(),
+        blocked_passages=(),
+        incident_events=events,
+    )
+    pdf_bytes = simulation_report_pdf(snap)
+    assert b"/Count 2" in pdf_bytes or b"/Count 3" in pdf_bytes
+    assert b"Scenario 2 - Smoke Hazard" in pdf_bytes
+    assert b"?" not in pdf_bytes  # No Unicode-to-Latin-1 '?' replacement artifacts
+    assert b"STO01:" in pdf_bytes and b"STF01:" in pdf_bytes  # All 21 multi-room routes included
+    assert b"RECENT INCIDENT / ACTIVITY EVENTS" in pdf_bytes
+

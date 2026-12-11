@@ -79,3 +79,6 @@ MQTT_INDICATOR_TOPIC = (
 MQTT_USERNAME = _get_config_value("SMARTEVAC_MQTT_USERNAME") or None
 MQTT_PASSWORD = _get_config_value("SMARTEVAC_MQTT_PASSWORD") or None
 MQTT_COMMUNICATION_TIMEOUT_SECONDS = SENSOR_STALE_AFTER_SECONDS
+ALLOW_PUBLIC_HARDWARE_CONTROLS = (
+    _get_config_value("SMARTEVAC_ALLOW_PUBLIC_HARDWARE_CONTROLS", "true") or "true"
+).strip().lower() not in {"0", "false", "no", "off"}

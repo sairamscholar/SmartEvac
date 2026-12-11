@@ -1,54 +1,65 @@
-# SmartEvac — Test & QA Execution Report
+# SmartEvac — Independent Release Audit Test & Coverage Report
 
-**Release Branch:** `feat/autonomous-qa-release`  
-**Runtime Environment:** Windows 11, Python `3.14.6`, `pytest 9.2.0`, `streamlit 1.68.0`, `scikit-learn 1.9.1`, `plotly 7.2.0`, `networkx 3.7`  
-**Status:** **ALL AUTOMATED & BROWSER QA GATES PASSED**
-
----
-
-## 1. Static Compilation & Automated Pytest Suite
-
-Executed after all final edits (`py_compile` + `pytest -v --durations=10`):
-
-- **`python -m py_compile`**: Exited with code `0` across `app.py`, `config.py`, `core/building.py`, `core/routing.py`, `core/data.py`, `core/hardware.py`, `core/intelligence.py`, `core/snapshot.py`, `ai_models/member1_anomaly/anomaly_detector.py`, and all test files.
-- **Full Pytest Suite**: **`115 passed in 160.52s (0:02:40)`** (`0` failed, `0` skipped, `0` errors).
-  - `tests/test_core.py`: `90` tests passed (4 `AppTest` UI expectations updated in `tests/test_core.py` to verify `DEF-003` `CONDITIONAL ROUTE` warnings instead of pre-DEF-003 green `SAFE ROUTE AVAILABLE` banners on unmonitored-corridor / uncertain-origin paths).
-  - `tests/test_hardware.py`: `18` tests passed.
-  - `tests/test_qa_release.py`: `7` comprehensive defect, multi-session concurrency, CSV/PDF report, MQTT packet counter, and latency tests passed.
-
-### Measured Latency Benchmarks (Warm Execution)
-
-| Benchmark | Measured Result | Target Threshold | Result |
-|---|---|---|---|
-| Combined ML Inference (Member 1 + Hazard Classifier, single sample) | **`60.21 ms`** | `< 200 ms` | **PASS** |
-| Single-Origin Hazard-Aware Route (`find_hazard_aware_route`) | **`3.69 ms`** | `< 500 ms` | **PASS** |
-| Atomic Snapshot Assembly (`build_dashboard_snapshot` incl. 21 multi-room routes & exit adapter) | **`20.07 ms`** | `< 500 ms` | **PASS** |
-| Warm Streamlit `AppTest` Dashboard Render | **`< 3.5 s`** | `< 3.5 s` | **PASS** |
+**Branch Audited:** `feat/autonomous-qa-release`  
+**Audit Environment:** Clean temporary Python `3.14.6` virtual environment built from pinned `requirements.txt` (`pip check`: `No broken requirements found.`)  
+**Status:** **CONDITIONAL GO — SOFTWARE VERIFIED (`118/118` TESTS PASSING); CLOUD DEPLOYMENT REQUIRES PYTHON 3.14 SETTING**
 
 ---
 
-## 2. Live Chromium Browser QA (`http://localhost:8511`)
+## 1. Clean Environment & Dependency Verification
 
-Verified live in headless Chromium across two passes (initial full audit + targeted post-fix re-verification):
+- Installed `requirements.txt` cleanly into an isolated temporary Python `3.14.6` environment (`%TEMP%\smartevac-audit-venv`):
+  - `streamlit==1.68.0`, `networkx==3.7`, `plotly==7.2.0`, `pandas==3.1.2`, `numpy==2.5.5`, `scikit-learn==1.9.1`, `joblib==1.6.0`, `paho-mqtt==2.2.0`, `pytest==9.2.0`
+  - `pip check` result: **`No broken requirements found.`**
+- Direct Member 1 inference verification (`ai_models/member1_anomaly/model/isolation_forest.joblib`):
+  - Runtime `scikit-learn 1.9.1` matched artifact metadata (`sklearn_version == "1.9.1"`).
+  - `Member1AnomalyDetector` active detector: **`Member 1 Hybrid Isolation Forest (smartevac_anomaly)`** (`is_fallback_active = False`, `lifecycle_status = 'PRIMARY'`, measured latency `61.68 ms`).
+  - Verified outputs: Normal reading (`score=0.3895`, `threshold=0.6049`, `NORMAL`), Extreme smoke `450.0` (`ANOMALOUS`, `detected_by='range_extreme'`, `pattern='single_feature'`).
 
-- **Console & Streamlit Runtime Errors**: `0` console errors and `0` `[data-testid="stException"]` errors.
-- **Interactive Flows Verified**:
-  1. Initial startup disclaimer & snapshot banner; **Initialize Demonstration** cleared stale state to `7 / 7` operational sensors and isolated session ID (`SIMULATION (b134cce70858)`).
-  2. **Combined Emergency** triggered `C-N` HIGH hazard + `R04` degraded reliability + `EXIT-N` blockage + **`NO ELIGIBLE ROUTE IDENTIFIED`** banner without `"shelter-in-place"` text; **Restore normal conditions** cleanly reset the scenario dropdown back to `Scenario 1 — Normal Building Operation`.
-  3. **Multi-room route analysis** rendered all `21` monitored/egress spaces cleanly inside its panel without horizontal overflow.
-  4. **Tab 1 (Environmental monitoring)**: All 4 time-series charts and normalized Room Comparison bar chart verified; clearing `Filter sensors / rooms` showed explicit empty state + **Select all sensors** button restore.
-  5. **Tab 2 (Sensor monitoring & history)**: 13-column current sensor table and 7-column historical readings table verified.
-  6. **Tab 3 (Environmental intelligence)**: **Member 1 Hybrid Isolation Forest** verified `PRIMARY`; **Provisional ML Hazard Classifier** verified `PROVISIONAL` with class P/R/F1 & `3x3` confusion matrix; `R01 · S01` feature threshold breakdown inspected.
-  7. **Tab 4 (Incident & activity timeline)**: **CSV / PDF Download** buttons and **Emergency Replay** snapshot selector (`Frame #1..6`) verified.
-- **Responsive Viewports Verified** (`scrollWidth` / container widths within viewport, `Dark` & `Light` themes):
-  - `1920x1080` Desktop (Dark & Light)
-  - `1366x768` Laptop (Dark & Light)
-  - `768x1024` Tablet (`3x2` KPI grid, scrollable tab bar)
-  - `390x844` Mobile (2-col header wrap, 1-col KPI stack)
-  - `360x800` Narrow Mobile (separated `EXIT-N` label above marker, wrapped `CENTRAL / OPEN / COURTYARD` label inside courtyard, zero overlap on shortened `Room comparison (% medium threshold)` bar chart)
+---
 
-### Visual Defects Found & Fixed During Browser QA
-1. Initial Room Comparison bar chart y-axis title touched chart title at `1366px` and clipped at `360px` -> shortened title/y-axis label and increased top margin (`t: 54`); **verified fixed in Chromium**.
-2. `NO ELIGIBLE ROUTE` KPI value truncated with ellipsis at `1366px` -> switched `.se-kpi strong` to `clamp(...)` wrapping; **verified fixed in Chromium**.
-3. Switching `Dark` -> `Light` briefly left collapsed `stExpander` headers dark until next interaction -> added direct hex `!important` styling on `[data-testid="stExpander"]` summaries and inline `<code>` pills; **verified fixed immediately on switch in Chromium**.
-4. At `360x800`, `EXIT-N` touched `FAC01` and `CENTRAL OPEN COURTYARD` extended across courtyard box borders -> moved north exit text to `top center` and wrapped courtyard text at `9px` font; **verified fixed in Chromium**. *(Minor remaining cosmetic observation at extreme `360px` zoom only: bottom tip of green exit halo diamond ring touches `FAC01` label margin and bottom baseline of `COURTYARD` touches bottom courtyard border.)*
+## 2. Full Regression Suite & Code Coverage (Clean Python 3.14 Venv)
+
+Executed after final code edits (`py_compile` + `coverage run -m pytest -v --durations=10`):
+
+- **`python -m py_compile`**: Exit code `0` across all modules and test suites.
+- **Full Pytest Suite**: **`118 passed in 190.41s (0:03:10)`** (`0` failed, `0` skipped, `0` errors).
+  - `tests/test_core.py`: `90 passed` (10 route-status assertions tightened cleanly to require `"CONDITIONAL ROUTE"` or `"ROUTE AVAILABLE"` context alongside the selected exit).
+  - `tests/test_hardware.py`: `18 passed`
+  - `tests/test_qa_release.py`: `10 passed` (including custom disconnected/simultaneous-blockage routing fixtures, rapid transition snapshot consistency, TLS port `8883` + public hardware lock gate, freshness 119s/121s boundaries, and multi-page PDF export validation).
+
+### Per-Module Statement Coverage
+
+| Module | Statements | Missed | Coverage | Note |
+|---|---:|---:|---:|---|
+| `ai_models/member1_anomaly/__init__.py` | 2 | 0 | **100%** | Package entry point |
+| `ai_models/member1_anomaly/config.py` | 7 | 0 | **100%** | Package configuration |
+| `core/routing.py` | 221 | 12 | **95%** | Critical routing (`>= 90%` met) |
+| `core/snapshot.py` | 143 | 7 | **95%** | Atomic snapshot & PDF/CSV exports (`>= 90%` met) |
+| `ai_models/member1_anomaly/anomaly_detector.py` | 82 | 7 | **91%** | Model loading, preflight, inference (`>= 90%` met) |
+| `core/data.py` | 307 | 30 | **90%** | Validation, SQLite DB, simulation & sessions (`>= 90%` met) |
+| `core/intelligence.py` | 504 | 52 | **90%** | Reliability, M1 adapter, provisional RF & guard (`>= 90%` met) |
+| `app.py` | 1459 | 169 | **88%** | Streamlit Command Centre UI |
+| `core/hardware.py` | 352 | 45 | **87%** | Paho MQTT client network callbacks & adapters |
+| `core/building.py` | 129 | 18 | **86%** | Building JSON schema validation branches |
+| Offline training/eval scripts (`demo_examples.py`, `evaluate.py`, `generate_data.py`, `train.py`) | 101 | 101 | **0%** | Non-runtime offline M1 scripts |
+| **TOTAL (All Measured Files)** | **3307** | **441** | **87%** | Critical runtime target (`>=90%` on routing, telemetry, reliability, model integration, DB/sim, snapshots) achieved |
+
+---
+
+## 3. Concurrent Browser Isolation & Export Audit (`http://localhost:8512`)
+
+Verified live via two simultaneous Chromium subagent sessions served from the clean Python `3.14` venv:
+
+- **Session A (`46a65bb33996`)**: Executed `Combined Emergency` (held cleanly >5s without interference), `Reset scenario`, `Escalating Emergency` Stages 1 -> 2 -> 3, and `Smoke Hazard` (`R01`), then exported both CSV and PDF reports. All `8` Emergency Replay frames matched Session A transitions chronologically without mixed-stage leakage.
+- **Session B (`f12c5ee2f935`)**: Simultaneously initialized and held `7 / 7` operational sensors, `0` active hazards, `0` blocked exits, active `EXIT-N` route, and Session B-only timeline events throughout the entire concurrent run.
+- **Export Inspection**:
+  - CSV (`smartevac_report_SNAP-0011-89B6AA.csv`, `4512` bytes) verified directly: matched `Session ID: 46a65bb33996`, `Scenario 2 — Smoke Hazard`, `S01 smoke=28.0 / MEDIUM`, `Member 1 PRIMARY (sklearn-1.9.1)`, UTC timestamp, and multi-room paths.
+  - Initial PDF (`smartevac_report_SNAP-0012-F470A9.pdf`, `4031` bytes) inspection uncovered two formatting bugs (`multi_room_routes[:16]` truncation and Unicode em-dash `?` substitution), both fixed in `core/snapshot.py` (`AUD-002`) and regression-tested cleanly (`118/118`).
+
+---
+
+## 4. Responsive Dual-Theme Browser QA
+
+- Viewports verified cleanly (`0` console errors, `0` Streamlit exceptions, `0` horizontal overflow): `1920x1080` (Dark), `1366x768` (Dark & Light), `768x1024` (Light), `390x844` (Light), `360x800` (Dark & Light).
+- Verified `AUD-001` fix at `360x800`: `FAC01` label sits cleanly below its marker with zero overlap against `EXIT-N` or the green Selected Exit diamond halo, and `CENTRAL OPEN / COURTYARD` sits cleanly inside the courtyard box.

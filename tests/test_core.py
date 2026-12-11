@@ -1581,19 +1581,19 @@ def test_dashboard_runtime_blockages_origin_and_stale_db_preservation(tmp_path):
         w for w in dashboard.multiselect if w.key == "runtime_blocked_exits"
     ).set_value(["EXIT-N"]).run()
     assert not dashboard.exception
-    assert any("EXIT-S" in item.value for item in (*dashboard.warning, *dashboard.success))
+    assert any("EXIT-S" in item.value and ("CONDITIONAL ROUTE" in item.value or "ROUTE AVAILABLE" in item.value) for item in (*dashboard.warning, *dashboard.success))
 
     next(
         w for w in dashboard.button if w.key == "reset_runtime_blockages"
     ).click().run()
     assert not dashboard.exception
-    assert any("EXIT-N" in item.value for item in (*dashboard.warning, *dashboard.success))
+    assert any("EXIT-N" in item.value and ("CONDITIONAL ROUTE" in item.value or "ROUTE AVAILABLE" in item.value) for item in (*dashboard.warning, *dashboard.success))
 
     next(
         w for w in dashboard.selectbox if w.key == "route_start_location"
     ).set_value("R04").run()
     assert not dashboard.exception
-    assert any("EXIT-S" in item.value for item in (*dashboard.warning, *dashboard.success))
+    assert any("EXIT-S" in item.value and ("CONDITIONAL ROUTE" in item.value or "ROUTE AVAILABLE" in item.value) for item in (*dashboard.warning, *dashboard.success))
 
     # Blocking multiple passages around R04 yields NO SAFE ROUTE AVAILABLE.
     next(
@@ -1622,7 +1622,7 @@ def test_end_to_end_intelligence_routing_and_sensor_table_consistency(tmp_path):
         w for w in dashboard.button if w.label == "Restore normal conditions"
     ).click().run()
     assert not dashboard.exception
-    assert any("EXIT-N" in item.value for item in (*dashboard.warning, *dashboard.success))
+    assert any("EXIT-N" in item.value and ("CONDITIONAL ROUTE" in item.value or "ROUTE AVAILABLE" in item.value) for item in (*dashboard.warning, *dashboard.success))
     assert any(
         "ML hazard classification" in item.value
         for item in (*dashboard.markdown, *dashboard.text)
@@ -1650,7 +1650,7 @@ def test_end_to_end_intelligence_routing_and_sensor_table_consistency(tmp_path):
         w for w in dashboard.selectbox if w.key == "route_start_location"
     ).set_value("R04").run()
     assert not dashboard.exception
-    assert any("EXIT-S" in item.value for item in (*dashboard.warning, *dashboard.success))
+    assert any("EXIT-S" in item.value and ("CONDITIONAL ROUTE" in item.value or "ROUTE AVAILABLE" in item.value) for item in (*dashboard.warning, *dashboard.success))
 
     # Frozen sensor scenario on R04 marks it UNRELIABLE, keeping R04 usable only as origin with conditional warning.
     next(
@@ -1674,7 +1674,7 @@ def test_end_to_end_intelligence_routing_and_sensor_table_consistency(tmp_path):
         w for w in dashboard.button if w.label == "Restore normal conditions"
     ).click().run()
     assert not dashboard.exception
-    assert any("EXIT-N" in item.value for item in (*dashboard.warning, *dashboard.success))
+    assert any("EXIT-N" in item.value and ("CONDITIONAL ROUTE" in item.value or "ROUTE AVAILABLE" in item.value) for item in (*dashboard.warning, *dashboard.success))
 
 
 def test_phase2_demo_scenarios_execute_and_isolate_hardware(tmp_path):
@@ -1853,13 +1853,13 @@ def test_phase2_scenario_demonstration_centre_dashboard_workflow(tmp_path):
     demo_selector.set_value("normal_operation")
     next(w for w in dashboard.button if w.key == "demo_start_scenario").click().run()
     assert not dashboard.exception
-    assert any("EXIT-N" in item.value for item in (*dashboard.warning, *dashboard.success))
+    assert any("EXIT-N" in item.value and ("CONDITIONAL ROUTE" in item.value or "ROUTE AVAILABLE" in item.value) for item in (*dashboard.warning, *dashboard.success))
 
     # Start Scenario 4 (Blocked Emergency Exit) -> reroutes to EXIT-S
     next(w for w in dashboard.selectbox if w.key == "demo_scenario_choice").set_value("blocked_exit").run()
     next(w for w in dashboard.button if w.key == "demo_start_scenario").click().run()
     assert not dashboard.exception
-    assert any("EXIT-S" in item.value for item in (*dashboard.warning, *dashboard.success))
+    assert any("EXIT-S" in item.value and ("CONDITIONAL ROUTE" in item.value or "ROUTE AVAILABLE" in item.value) for item in (*dashboard.warning, *dashboard.success))
     assert dashboard.session_state["runtime_blocked_exits"] == ["EXIT-N"]
 
     # Rerun does not insert duplicate rows
@@ -1896,7 +1896,7 @@ def test_phase2_scenario_demonstration_centre_dashboard_workflow(tmp_path):
     next(w for w in dashboard.button if w.key == "demo_reset_scenario").click().run()
     assert not dashboard.exception
     assert dashboard.session_state["runtime_blocked_exits"] == []
-    assert any("EXIT-N" in item.value for item in (*dashboard.warning, *dashboard.success))
+    assert any("EXIT-N" in item.value and ("CONDITIONAL ROUTE" in item.value or "ROUTE AVAILABLE" in item.value) for item in (*dashboard.warning, *dashboard.success))
 
     # Incident timeline captured scenario, blockage, hazard, and route events
     events = dashboard.session_state["_dashboard_activity_events"]
@@ -2531,7 +2531,7 @@ def test_phase3c_all_six_scenarios_and_inspector_consistency_in_dashboard(tmp_pa
     next(w for w in dashboard.selectbox if w.key == "demo_scenario_choice").set_value("normal_operation").run()
     next(w for w in dashboard.button if w.key == "demo_start_scenario").click().run()
     assert not dashboard.exception
-    assert any("EXIT-N" in item.value for item in (*dashboard.warning, *dashboard.success))
+    assert any("EXIT-N" in item.value and ("CONDITIONAL ROUTE" in item.value or "ROUTE AVAILABLE" in item.value) for item in (*dashboard.warning, *dashboard.success))
 
     # Scenario 2: Smoke hazard (R01)
     next(w for w in dashboard.selectbox if w.key == "demo_scenario_choice").set_value("smoke_hazard").run()
@@ -2552,4 +2552,4 @@ def test_phase3c_all_six_scenarios_and_inspector_consistency_in_dashboard(tmp_pa
     # Restore normal
     next(w for w in dashboard.button if w.key == "demo_restore_normal").click().run()
     assert not dashboard.exception
-    assert any("EXIT-N" in item.value for item in (*dashboard.warning, *dashboard.success))
+    assert any("EXIT-N" in item.value and ("CONDITIONAL ROUTE" in item.value or "ROUTE AVAILABLE" in item.value) for item in (*dashboard.warning, *dashboard.success))

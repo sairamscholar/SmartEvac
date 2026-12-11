@@ -177,6 +177,8 @@ class MqttSensorReceiver:
         self._duplicate_count = 0
         self._rejected_count = 0
         self._client.reconnect_delay_set(min_delay=1, max_delay=30)
+        if broker_port == 8883 and hasattr(self._client, "tls_set"):
+            self._client.tls_set()
         if username:
             self._client.username_pw_set(username, password)
         atexit.register(self.stop)
