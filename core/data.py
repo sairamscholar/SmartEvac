@@ -302,7 +302,8 @@ def initialize_database(database_path: Path) -> None:
                     humidity REAL NOT NULL,
                     timestamp TEXT NOT NULL,
                     source TEXT NOT NULL DEFAULT 'SIMULATION',
-                    message_key TEXT
+                    message_key TEXT,
+                    session_id TEXT
                 )
                 """
             )
@@ -323,6 +324,16 @@ def initialize_database(database_path: Path) -> None:
                 connection.execute(
                     "ALTER TABLE sensor_readings ADD COLUMN message_key TEXT"
                 )
+            if "session_id" not in columns:
+                connection.execute(
+                    "ALTER TABLE sensor_readings ADD COLUMN session_id TEXT"
+                )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sensor_readings_source_session
+                ON sensor_readings (source, session_id, id)
+                """
+            )
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_sensor_readings_sensor_id_id
@@ -364,6 +375,7 @@ def store_sensor_reading(
     *,
     source: DataSource = "SIMULATION",
     message_key: str | None = None,
+    session_id: str | None = None,
 ) -> int:
     """Validate and store a reading with parameterized SQL; return its row ID."""
     validate_sensor_reading(reading, sensor_registry)
@@ -376,6 +388,7 @@ def store_sensor_reading(
                 reading,
                 source,
                 message_key,
+                session_id=session_id if source == "SIMULATION" else None,
             )
 
 
@@ -386,6 +399,7 @@ def ingest_sensor_reading(
     *,
     source: DataSource = "SIMULATION",
     message_key: str | None = None,
+    session_id: str | None = None,
 ) -> IngestionResult:
     """Validate a source-independent reading and persist it when accepted."""
     _validate_ingestion_metadata(source, message_key)
@@ -415,6 +429,7 @@ def ingest_sensor_reading(
                     reading,
                     source,
                     message_key,
+                    session_id=session_id if source == "SIMULATION" else None,
                 )
             except sqlite3.IntegrityError:
                 if message_key is None:
@@ -436,11 +451,50 @@ def ingest_sensor_reading(
     return IngestionResult(accepted=True, row_id=row_id)
 
 
+def ingest_sensor_readings_batch(
+    database_path: Path,
+    readings: list[Mapping[str, object]],
+    sensor_registry: Mapping[str, str],
+    *,
+    source: DataSource = "SIMULATION",
+    session_id: str | None = None,
+) -> list[IngestionResult]:
+    """Validate and atomically commit valid readings in one transaction."""
+    _validate_ingestion_metadata(source, None)
+    validated: list[tuple[Mapping[str, object], ValidationResult]] = [
+        (reading, validate_sensor_reading_result(reading, sensor_registry))
+        for reading in readings
+    ]
+    accepted_readings = [r for r, v in validated if v.valid]
+    if not accepted_readings:
+        return [IngestionResult(accepted=False, error=v.error) for _, v in validated]
+    initialize_database(database_path)
+    scoped_session = session_id if source == "SIMULATION" else None
+    results: list[IngestionResult] = []
+    with closing(sqlite3.connect(database_path)) as connection:
+        with connection:
+            for reading, validation in validated:
+                if not validation.valid:
+                    results.append(IngestionResult(accepted=False, error=validation.error))
+                    continue
+                row_id = _insert_sensor_reading(
+                    connection,
+                    reading,
+                    source,
+                    None,
+                    session_id=scoped_session,
+                )
+                results.append(IngestionResult(accepted=True, row_id=row_id))
+    return results
+
+
 def get_latest_sensor_readings(
     database_path: Path,
     source: DataSource | None = "SIMULATION",
+    *,
+    session_id: str | None = None,
 ) -> dict[str, SensorReading]:
-    """Return latest readings for one source (SIMULATION by default)."""
+    """Return latest readings for one source (and optional SIMULATION session_id)."""
     _validate_source(source)
     if not database_path.exists():
         return {}
@@ -450,11 +504,17 @@ def get_latest_sensor_readings(
             SELECT id, sensor_id, room_id, smoke, air_quality, temperature, humidity, timestamp
             FROM sensor_readings
         """
-        parameters: tuple[str, ...] = ()
+        clauses: list[str] = []
+        parameters: list[str] = []
         if source is not None:
-            query += " WHERE source = ?"
-            parameters = (source,)
-        rows = connection.execute(query + " ORDER BY id", parameters).fetchall()
+            clauses.append("source = ?")
+            parameters.append(source)
+        if session_id is not None and source == "SIMULATION":
+            clauses.append("session_id = ?")
+            parameters.append(session_id)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        rows = connection.execute(query + " ORDER BY id", tuple(parameters)).fetchall()
 
     latest: dict[str, tuple[datetime, int, SensorReading]] = {}
     for row in rows:
@@ -472,6 +532,8 @@ def get_sensor_history(
     sensor_registry: Mapping[str, str] | None = None,
     limit: int = 100,
     source: DataSource | None = "SIMULATION",
+    *,
+    session_id: str | None = None,
 ) -> list[SensorReading]:
     """Return one source's history oldest-first (SIMULATION by default)."""
     _validate_source(source)
@@ -491,22 +553,30 @@ def get_sensor_history(
             FROM sensor_readings
             WHERE sensor_id = ?
         """
-        parameters: tuple[object, ...] = (sensor_id,)
+        parameters: list[object] = [sensor_id]
         if source is not None:
             query += " AND source = ?"
-            parameters += (source,)
+            parameters.append(source)
+        if session_id is not None and source == "SIMULATION":
+            query += " AND session_id = ?"
+            parameters.append(session_id)
         query += " ORDER BY julianday(timestamp) DESC, id DESC LIMIT ?"
-        parameters += (limit,)
-        rows = connection.execute(query, parameters).fetchall()
+        parameters.append(limit)
+        rows = connection.execute(query, tuple(parameters)).fetchall()
     return [_row_to_reading(row) for row in reversed(rows)]
 
 
 def load_sensor_readings(
     database_path: Path,
     source: DataSource | None = "SIMULATION",
+    *,
+    session_id: str | None = None,
+    limit: int = 2000,
 ) -> list[SensorReading]:
-    """Return one source's readings oldest-first (SIMULATION by default)."""
+    """Return bounded one source's readings oldest-first (SIMULATION by default)."""
     _validate_source(source)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("limit must be a positive integer")
     if not database_path.exists():
         return []
     initialize_database(database_path)
@@ -515,15 +585,21 @@ def load_sensor_readings(
             SELECT sensor_id, room_id, smoke, air_quality, temperature, humidity, timestamp
             FROM sensor_readings
         """
-        parameters: tuple[str, ...] = ()
+        clauses: list[str] = []
+        parameters: list[object] = []
         if source is not None:
-            query += " WHERE source = ?"
-            parameters = (source,)
+            clauses.append("source = ?")
+            parameters.append(source)
+        if session_id is not None and source == "SIMULATION":
+            clauses.append("session_id = ?")
+            parameters.append(session_id)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
         rows = connection.execute(
-            query + " ORDER BY julianday(timestamp), id",
-            parameters,
+            query + " ORDER BY julianday(timestamp) DESC, id DESC LIMIT ?",
+            (*parameters, limit),
         ).fetchall()
-    return [_row_to_reading(row) for row in rows]
+    return [_row_to_reading(row) for row in reversed(rows)]
 
 
 def record_sensor_message_event(
@@ -611,18 +687,21 @@ def _insert_sensor_reading(
     reading: Mapping[str, object],
     source: DataSource,
     message_key: str | None,
+    *,
+    session_id: str | None = None,
 ) -> int:
     cursor = connection.execute(
         """
         INSERT INTO sensor_readings
             (sensor_id, room_id, smoke, air_quality, temperature, humidity,
-             timestamp, source, message_key)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             timestamp, source, message_key, session_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             *(reading[field] for field in _REQUIRED_FIELDS),
             source,
             message_key,
+            session_id,
         ),
     )
     return int(cursor.lastrowid)

@@ -1,8 +1,9 @@
 """Shortest and hazard-aware routing over the configured building graph."""
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Literal
 
 import networkx as nx
 
@@ -13,10 +14,17 @@ from config import (
     ROUTE_MEDIUM_HAZARD_PENALTY,
 )
 
+RouteStatus = Literal[
+    "ROUTE_AVAILABLE",
+    "CONDITIONAL_ROUTE",
+    "NO_ELIGIBLE_ROUTE",
+    "DATA_UNAVAILABLE",
+]
+
 
 @dataclass(frozen=True)
 class HazardAwareRoute:
-    """Selected safe route and the conditions that affected route selection."""
+    """Selected candidate route and the conditions that affected route selection."""
 
     start_location: str
     available: bool
@@ -28,6 +36,14 @@ class HazardAwareRoute:
     avoided_exits: dict[str, str] = field(default_factory=dict)
     blocked_passages: dict[str, str] = field(default_factory=dict)
     unassessed_locations: dict[str, str] = field(default_factory=dict)
+    route_status: RouteStatus = "NO_ELIGIBLE_ROUTE"
+    origin_uncertain: bool = False
+    uses_unassessed_locations: bool = False
+    uses_medium_hazard_locations: bool = False
+    rerouted_from_hazard: bool = False
+    rerouted_from_blockage: bool = False
+    uncertainty_reasons: tuple[str, ...] = ()
+    candidate_exits_evaluated: int = 0
 
 
 def find_route(
@@ -110,6 +126,19 @@ def find_hazard_aware_route(
         else:
             available_exits.append(exit_id)
 
+    has_monitored_nodes = any(
+        metadata.get("sensor_ids") or metadata.get("sensor_id")
+        for _, metadata in graph.nodes(data=True)
+    )
+    has_usable_telemetry = any(
+        state[0] in {"NORMAL", "MEDIUM", "HIGH"} for state in node_states.values()
+    )
+    no_route_status: RouteStatus = (
+        "DATA_UNAVAILABLE"
+        if has_monitored_nodes and not has_usable_telemetry
+        else "NO_ELIGIBLE_ROUTE"
+    )
+
     if not available_exits:
         return HazardAwareRoute(
             start_location=start,
@@ -121,6 +150,10 @@ def find_hazard_aware_route(
             blocked_locations=blocked_locations,
             avoided_exits=avoided_exits,
             unassessed_locations=unassessed_locations,
+            route_status=no_route_status,
+            origin_uncertain=start in blocked_locations,
+            rerouted_from_hazard=bool(blocked_locations),
+            rerouted_from_blockage=bool(avoided_exits),
         )
 
     safe_graph = nx.DiGraph()
@@ -189,6 +222,11 @@ def find_hazard_aware_route(
             avoided_exits=avoided_exits,
             blocked_passages=blocked_passages,
             unassessed_locations=unassessed_locations,
+            route_status=no_route_status,
+            origin_uncertain=start in blocked_locations,
+            rerouted_from_hazard=bool(blocked_locations),
+            rerouted_from_blockage=bool(avoided_exits or blocked_passages),
+            candidate_exits_evaluated=len(available_exits),
         )
 
     medium_locations = [
@@ -196,6 +234,43 @@ def find_hazard_aware_route(
         for node_id in best_route[1:]
         if node_states[node_id][0] == "MEDIUM"
     ]
+    unassessed_on_route = [
+        node_id for node_id in best_route if node_id in unassessed_locations
+    ]
+    origin_uncertain = start in blocked_locations
+    uses_unassessed = bool(unassessed_on_route)
+    uses_medium = bool(medium_locations)
+
+    uncertainty_reasons: list[str] = []
+    if origin_uncertain:
+        uncertainty_reasons.append(
+            f"Origin {start} is blocked/unreliable ({blocked_locations[start]})."
+        )
+    if uses_medium:
+        uncertainty_reasons.append(
+            f"Traverses MEDIUM hazard location(s): {', '.join(medium_locations)}."
+        )
+    if uses_unassessed:
+        uncertainty_reasons.append(
+            f"Traverses unmonitored/unassessed location(s): {', '.join(unassessed_on_route)}."
+        )
+
+    route_status: RouteStatus = (
+        "CONDITIONAL_ROUTE"
+        if (origin_uncertain or uses_unassessed or uses_medium)
+        else "ROUTE_AVAILABLE"
+    )
+    baseline_exit, baseline_route = _baseline_unconstrained_route(graph, start, exits)
+    path_altered = baseline_route is not None and tuple(best_route) != baseline_route
+    rerouted_from_blockage = bool(
+        (avoided_exits or blocked_passages)
+        and (path_altered or (baseline_exit in avoided_exits))
+    )
+    rerouted_from_hazard = bool(
+        (blocked_locations or uses_medium)
+        and (path_altered or rerouted_from_blockage is False and bool(blocked_locations))
+    )
+
     explanation = (
         f"Selected the lowest-cost safe route to {best_exit} after evaluating "
         f"{len(available_exits)} eligible exit(s). Cost is schematic distance "
@@ -211,6 +286,12 @@ def find_hazard_aware_route(
             f" The blocked/unknown start {start} is retained only as the route "
             "origin; it is not re-entered."
         )
+    if uses_unassessed:
+        explanation += (
+            " Route traverses unmonitored nodes ("
+            + ", ".join(unassessed_on_route)
+            + "); conditions there are unassessed."
+        )
     return HazardAwareRoute(
         start_location=start,
         available=True,
@@ -222,7 +303,62 @@ def find_hazard_aware_route(
         avoided_exits=avoided_exits,
         blocked_passages=blocked_passages,
         unassessed_locations=unassessed_locations,
+        route_status=route_status,
+        origin_uncertain=origin_uncertain,
+        uses_unassessed_locations=uses_unassessed,
+        uses_medium_hazard_locations=uses_medium,
+        rerouted_from_hazard=rerouted_from_hazard,
+        rerouted_from_blockage=rerouted_from_blockage,
+        uncertainty_reasons=tuple(uncertainty_reasons),
+        candidate_exits_evaluated=len(available_exits),
     )
+
+
+def compute_multi_room_routes(
+    graph: nx.Graph,
+    intelligence_outputs: Iterable[object],
+    origins: Sequence[str] | None = None,
+) -> list[HazardAwareRoute]:
+    """Calculate candidate evacuation routes simultaneously from multiple starting rooms."""
+    cached_outputs = list(intelligence_outputs)
+    if origins is None:
+        target_origins = sorted(
+            node_id
+            for node_id, metadata in graph.nodes(data=True)
+            if metadata.get("type") not in {"exit", "courtyard"}
+        )
+    else:
+        target_origins = [origin for origin in origins if origin in graph]
+    return [
+        find_hazard_aware_route(graph, origin, cached_outputs)
+        for origin in target_origins
+    ]
+
+
+def _baseline_unconstrained_route(
+    graph: nx.Graph,
+    start: str,
+    exits: list[str],
+) -> tuple[str | None, tuple[str, ...] | None]:
+    """Compute nominal minimum-distance route ignoring hazards and blockages."""
+    base_graph = nx.Graph()
+    base_graph.add_nodes_from(graph.nodes(data=True))
+    for u, v, data in graph.edges(data=True):
+        base_graph.add_edge(u, v, dist=_edge_distance(graph, u, v, data))
+    best_exit: str | None = None
+    best_route: list[str] | None = None
+    best_cost: float | None = None
+    for exit_id in exits:
+        try:
+            path = nx.shortest_path(base_graph, source=start, target=exit_id, weight="dist")
+            cost = float(nx.path_weight(base_graph, path, weight="dist"))
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            continue
+        if best_cost is None or cost < best_cost:
+            best_exit = exit_id
+            best_route = path
+            best_cost = cost
+    return best_exit, tuple(best_route) if best_route is not None else None
 
 
 def _location_state(

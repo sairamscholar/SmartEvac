@@ -1,15 +1,17 @@
 """Experimental hazard, anomaly, and sensor reliability assessments."""
 
 import math
+import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Literal, Protocol
 
 import numpy as np
+import sklearn
 from sklearn.ensemble import IsolationForest, RandomForestClassifier
-from sklearn.metrics import accuracy_score, f1_score
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_recall_fscore_support
 from sklearn.model_selection import train_test_split
 
 from config import (
@@ -73,6 +75,25 @@ class HazardModelEvaluation:
     macro_f1: float
     train_count: int
     test_count: int
+    per_class_metrics: dict[str, dict[str, float]] = field(default_factory=dict)
+    confusion_matrix: dict[str, dict[str, int]] = field(default_factory=dict)
+    dataset_note: str = (
+        "Synthetic correlated demonstration dataset; not validated on physical fire experiments."
+    )
+
+
+@dataclass(frozen=True)
+class ModelHealthStatus:
+    """Operational lifecycle telemetry for an AI/ML model component."""
+
+    component: str
+    model_name: str
+    model_version: str
+    lifecycle_status: Literal["PRIMARY", "PROVISIONAL", "FALLBACK", "UNAVAILABLE"]
+    last_success_at: str | None
+    failure_reason: str | None
+    last_latency_ms: float | None
+    validation_note: str
 
 
 @dataclass(frozen=True)
@@ -265,6 +286,8 @@ class MlHazardClassifier:
         self.evaluation: HazardModelEvaluation | None = None
         self.training_error: str | None = None
         self._inference_error: str | None = None
+        self._last_success_at: str | None = None
+        self._last_latency_ms: float | None = None
         self._use_safety_floor: bool = (
             training_readings is None or training_labels is None
         )
@@ -339,16 +362,63 @@ class MlHazardClassifier:
         )
         classifier.fit(x_train, y_train)
         y_pred = classifier.predict(x_test)
+        labels_order = ("LOW", "MEDIUM", "HIGH")
+        precisions, recalls, f1s, supports = precision_recall_fscore_support(
+            y_test,
+            y_pred,
+            labels=list(labels_order),
+            zero_division=0,
+        )
+        per_class = {
+            lbl: {
+                "precision": float(precisions[i]),
+                "recall": float(recalls[i]),
+                "f1": float(f1s[i]),
+                "support": int(supports[i]),
+            }
+            for i, lbl in enumerate(labels_order)
+        }
+        cm_raw = confusion_matrix(y_test, y_pred, labels=list(labels_order))
+        cm_dict = {
+            actual: {
+                predicted: int(cm_raw[r, c])
+                for c, predicted in enumerate(labels_order)
+            }
+            for r, actual in enumerate(labels_order)
+        }
         self.model = classifier
         self.evaluation = HazardModelEvaluation(
             accuracy=float(accuracy_score(y_test, y_pred)),
-            macro_f1=float(f1_score(y_test, y_pred, average="macro")),
+            macro_f1=float(f1_score(y_test, y_pred, average="macro", zero_division=0)),
             train_count=int(len(x_train)),
             test_count=int(len(x_test)),
+            per_class_metrics=per_class,
+            confusion_matrix=cm_dict,
         )
         self.training_error = None
         self._inference_error = None
         return True
+
+    def health_status(self) -> ModelHealthStatus:
+        """Return structured model health metadata for operational monitoring."""
+        lifecycle: Literal["PRIMARY", "PROVISIONAL", "FALLBACK", "UNAVAILABLE"] = (
+            "FALLBACK"
+            if self.is_fallback_active
+            else ("PROVISIONAL" if self.is_provisional else "PRIMARY")
+        )
+        return ModelHealthStatus(
+            component="Environmental Hazard Classifier",
+            model_name=self.active_classifier_name,
+            model_version=f"sklearn-{sklearn.__version__}-rf-provisional",
+            lifecycle_status=lifecycle,
+            last_success_at=self._last_success_at,
+            failure_reason=self.load_error,
+            last_latency_ms=self._last_latency_ms,
+            validation_note=(
+                "Synthetic demonstration dataset only (n=900, stratified 75/25 split); "
+                "awaiting Member 2 final validated submission."
+            ),
+        )
 
     def classify(
         self,
@@ -421,6 +491,7 @@ class MlHazardClassifier:
 
         features, _ = _extract_features(reading)
         feature_array = np.asarray([features], dtype=float)
+        started = time.perf_counter()
         try:
             predicted = str(self.model.predict(feature_array)[0])
             probabilities = self.model.predict_proba(feature_array)[0]
@@ -447,6 +518,8 @@ class MlHazardClassifier:
                 classifier_name=self.FALLBACK_NAME,
                 is_fallback=True,
             )
+        self._last_latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        self._last_success_at = datetime.now(timezone.utc).isoformat()
 
         hazard_level: HazardLevel = (
             predicted if predicted in ("LOW", "MEDIUM", "HIGH") else "HIGH"  # type: ignore[assignment]
@@ -492,6 +565,16 @@ class MlHazardClassifier:
 def get_default_hazard_classifier() -> MlHazardClassifier:
     """Return the cached provisional ML hazard classifier."""
     return MlHazardClassifier()
+
+
+def load_hazard_classifier() -> HazardClassifier:
+    """Standardized factory slot for Member 2 integration (falls back to provisional RF)."""
+    try:
+        from ai_models.member2_hazard import get_hazard_classifier as _member2_loader  # type: ignore[import-not-found]
+
+        return _member2_loader()
+    except ImportError:
+        return MlHazardClassifier()
 
 
 def classify_hazard(
@@ -817,6 +900,8 @@ class Member1AnomalyDetector:
         self._artifact: dict | None = None
         self._load_error: str | None = None
         self._using_fallback: bool = False
+        self._last_success_at: str | None = None
+        self._last_latency_ms: float | None = None
 
     @property
     def active_detector_name(self) -> str:
@@ -928,6 +1013,7 @@ class Member1AnomalyDetector:
             "smoke": reading.get("smoke"),
             "air_quality": reading.get("air_quality"),
         }
+        started = time.perf_counter()
         try:
             from ai_models.member1_anomaly.anomaly_detector import detect_sensor_anomaly
 
@@ -943,6 +1029,8 @@ class Member1AnomalyDetector:
         ) as error:
             self._activate_fallback(f"Member 1 inference failed: {error}")
             return self._fallback_assess(reading)
+        self._last_latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        self._last_success_at = datetime.now(timezone.utc).isoformat()
 
         status_map: dict[object, AnomalyStatus] = {
             "normal": "NORMAL",
@@ -960,6 +1048,28 @@ class Member1AnomalyDetector:
             deviating_features=tuple(raw.get("deviating_features") or ()),
             detector_name=self.PRIMARY_NAME,
             is_fallback=False,
+        )
+
+    def health_status(self) -> ModelHealthStatus:
+        """Return structured lifecycle status for Member 1 anomaly detection."""
+        self.ensure_loaded()
+        version = (
+            f"sklearn-{self._artifact.get('sklearn_version', 'unknown')}"
+            if self._artifact is not None
+            else f"sklearn-{sklearn.__version__}-fallback"
+        )
+        return ModelHealthStatus(
+            component="Statistical Anomaly Detector",
+            model_name=self.active_detector_name,
+            model_version=version,
+            lifecycle_status="FALLBACK" if self.is_fallback_active else "PRIMARY",
+            last_success_at=self._last_success_at,
+            failure_reason=self.load_error,
+            last_latency_ms=self._last_latency_ms,
+            validation_note=(
+                "Synthetic training/calibration data (smartevac_anomaly); "
+                "flags statistical anomalies only, never hazard level or faults."
+            ),
         )
 
 

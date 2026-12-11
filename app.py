@@ -3,6 +3,7 @@
 import html
 import math
 import sqlite3
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -41,6 +42,7 @@ from core.data import (
     get_sensor_history,
     get_sensor_message_events,
     ingest_sensor_reading,
+    ingest_sensor_readings_batch,
     load_sensor_readings,
 )
 from core.intelligence import (
@@ -48,8 +50,15 @@ from core.intelligence import (
     Member1AnomalyDetector,
     MlHazardClassifier,
     build_intelligence_outputs,
+    load_hazard_classifier,
 )
-from core.routing import HazardAwareRoute, find_hazard_aware_route
+from core.routing import HazardAwareRoute, compute_multi_room_routes, find_hazard_aware_route
+from core.snapshot import (
+    DashboardSnapshot,
+    build_dashboard_snapshot,
+    simulation_report_csv,
+    simulation_report_pdf,
+)
 from core.hardware import (
     MqttReceiverSnapshot,
     MqttSensorReceiver,
@@ -279,8 +288,9 @@ def apply_simulated_scenario(
     *,
     step: int = 0,
     target_location: str | None = None,
+    session_id: str | None = None,
 ) -> ScenarioApplicationResult:
-    """Generate, validate, and ingest one user-requested demonstration scenario."""
+    """Generate, validate, and transactionally ingest one demonstration scenario."""
     if scenario not in DASHBOARD_SCENARIOS:
         raise ValueError(f"Unsupported dashboard scenario: {scenario}")
     resolved_target = (
@@ -294,11 +304,17 @@ def apply_simulated_scenario(
         step=step,
         target_location=resolved_target,
     )
+    results = ingest_sensor_readings_batch(
+        database_path,
+        readings,
+        sensor_registry,
+        source="SIMULATION",
+        session_id=session_id,
+    )
     accepted_count = 0
     rejected: list[tuple[str, str]] = []
     reading_overrides: dict[str, dict[str, object]] = {}
-    for reading in readings:
-        result = ingest_sensor_reading(database_path, reading, sensor_registry)
+    for reading, result in zip(readings, results):
         if result.accepted:
             accepted_count += 1
             if (
@@ -360,7 +376,8 @@ def apply_combined_emergency_scenario(
     hazard_location: str,
     degraded_location: str,
     step: int = 1,
-) -> ScenarioApplicationResult:
+    session_id: str | None = None,
+) -> tuple[ScenarioApplicationResult, dict[str, list[dict[str, object]]]]:
     """Compose normal baseline + HIGH hazard + frozen sensor degradation via existing generators."""
     if hazard_location not in sensor_registry.values():
         raise ValueError(f"No configured sensor is mapped to {hazard_location!r}")
@@ -417,8 +434,14 @@ def apply_combined_emergency_scenario(
     reading_overrides: dict[str, dict[str, object]] = {}
     history_overrides: dict[str, list[dict[str, object]]] = {}
     frozen_by_sensor: dict[str, list[dict[str, object]]] = {}
-    for reading in combined_readings:
-        result = ingest_sensor_reading(database_path, reading, sensor_registry)
+    results = ingest_sensor_readings_batch(
+        database_path,
+        combined_readings,
+        sensor_registry,
+        source="SIMULATION",
+        session_id=session_id,
+    )
+    for reading, result in zip(combined_readings, results):
         if result.accepted:
             accepted_count += 1
             if reading.get("room_id") == degraded_location:
@@ -455,6 +478,7 @@ def execute_demo_scenario(
     blockage_target: str | None = None,
     failure_mode: SimulationScenario = "frozen_sensor",
     combined_preset: str = "critical_no_route",
+    session_id: str | None = None,
 ) -> DemoExecutionResult:
     """Execute one structured Scenario Demonstration Centre scenario in SIMULATION mode."""
     if scenario_id not in DEMO_SCENARIO_LABELS:
@@ -476,6 +500,7 @@ def execute_demo_scenario(
             sensor_registry,
             "normal",
             step=safe_step,
+            session_id=session_id,
         )
         return DemoExecutionResult(
             scenario_id=scenario_id,
@@ -511,6 +536,7 @@ def execute_demo_scenario(
             "smoke_classroom",
             step=safe_step,
             target_location=resolved_target,
+            session_id=session_id,
         )
         affected_sensors = tuple(sensors_by_location.get(resolved_target, ()))
         return DemoExecutionResult(
@@ -549,6 +575,7 @@ def execute_demo_scenario(
             "combined_increasing",
             step=escalation_step,
             target_location=resolved_target,
+            session_id=session_id,
         )
         affected_sensors = tuple(sensors_by_location.get(resolved_target, ()))
         stage_name = _ESCALATION_STAGE_NAMES[clamped_stage - 1]
@@ -593,6 +620,7 @@ def execute_demo_scenario(
             sensor_registry,
             "normal",
             step=safe_step,
+            session_id=session_id,
         )
         return DemoExecutionResult(
             scenario_id=scenario_id,
@@ -630,6 +658,7 @@ def execute_demo_scenario(
             failure_mode,
             step=safe_step,
             target_location=resolved_target,
+            session_id=session_id,
         )
         affected_sensors = tuple(sensors_by_location.get(resolved_target, ()))
         reading_overrides = dict(app_result.reading_overrides or {})
@@ -690,6 +719,7 @@ def execute_demo_scenario(
         hazard_location=hazard_loc,
         degraded_location=degraded_loc,
         step=safe_step,
+        session_id=session_id,
     )
     affected_locs = (hazard_loc, degraded_loc, blocked_exit)
     affected_sensors = tuple(
@@ -782,7 +812,7 @@ def _node_text_position(graph: nx.Graph, node_id: str) -> str:
     node_type = metadata.get("type")
     coords = metadata["coordinates"]
     if node_type == "exit":
-        return "bottom center"
+        return "top center" if coords["y"] >= 80 else "bottom center"
     if node_type in ROOM_TYPES:
         if coords["y"] >= 85:
             return "top center"
@@ -832,6 +862,7 @@ def create_floor_plan_figure(
     intelligence_outputs: list[IntelligenceOutput],
     route_result: HazardAwareRoute | None,
     theme: str = "Dark",
+    alt_route: HazardAwareRoute | None = None,
 ) -> go.Figure:
     """Render the configured locations and connectivity as a schematic floor plan."""
     if theme not in _THEME_TOKENS:
@@ -923,6 +954,7 @@ def create_floor_plan_figure(
                     else palette["map_room_line"]
                 ),
                 "width": 2 if room_status in {"HIGH", "MEDIUM", "UNRELIABLE"} else 1,
+                "dash": "dot" if room_status in {"UNASSESSED", "UNRELIABLE"} else "solid",
             },
             layer="below",
         )
@@ -961,6 +993,34 @@ def create_floor_plan_figure(
                 },
                 hoverinfo="skip",
                 showlegend=False,
+            )
+        )
+
+    if (
+        alt_route is not None
+        and alt_route.available
+        and len(alt_route.route_nodes) > 1
+        and (
+            route_result is None
+            or not route_result.available
+            or alt_route.route_nodes != route_result.route_nodes
+        )
+    ):
+        alt_coords = [graph.nodes[node_id]["coordinates"] for node_id in alt_route.route_nodes]
+        figure.add_trace(
+            go.Scatter(
+                x=[point["x"] for point in alt_coords],
+                y=[point["y"] for point in alt_coords],
+                mode="lines",
+                line={
+                    "color": palette["primary_hover"],
+                    "width": 2.5,
+                    "dash": "dot",
+                },
+                name="Alternative route",
+                hovertemplate=(
+                    f"Alternative route -> {alt_route.selected_exit or 'Exit'}<extra></extra>"
+                ),
             )
         )
 
@@ -1104,13 +1164,24 @@ def create_floor_plan_figure(
             )
         )
 
+    legend_symbols = {
+        "LOW": "circle",
+        "MEDIUM": "triangle-up",
+        "HIGH": "octagon",
+        "UNASSESSED": "square-open",
+        "UNRELIABLE": "triangle-down",
+    }
     for status, color in hazard_colors.items():
         figure.add_trace(
             go.Scatter(
                 x=[None],
                 y=[None],
                 mode="markers",
-                marker={"size": 10, "color": color},
+                marker={
+                    "symbol": legend_symbols.get(status, "circle"),
+                    "size": 10,
+                    "color": color,
+                },
                 name=status.title(),
                 hoverinfo="skip",
             )
@@ -1130,6 +1201,74 @@ def create_floor_plan_figure(
             hoverinfo="skip",
         )
     )
+    if route_result is not None and route_result.start_location in graph:
+        start_coords = graph.nodes[route_result.start_location]["coordinates"]
+        figure.add_trace(
+            go.Scatter(
+                x=[start_coords["x"]],
+                y=[start_coords["y"]],
+                mode="markers",
+                marker={
+                    "symbol": "circle-open",
+                    "size": 24,
+                    "color": palette["map_route"],
+                    "line": {"width": 2.5, "color": palette["map_route"]},
+                },
+                name="Start location",
+                hovertemplate=f"Origin: {route_result.start_location}<extra></extra>",
+            )
+        )
+    if (
+        route_result is not None
+        and route_result.available
+        and route_result.selected_exit
+        and route_result.selected_exit in graph
+    ):
+        exit_coords = graph.nodes[route_result.selected_exit]["coordinates"]
+        figure.add_trace(
+            go.Scatter(
+                x=[exit_coords["x"]],
+                y=[exit_coords["y"]],
+                mode="markers",
+                marker={
+                    "symbol": "diamond-open",
+                    "size": 25,
+                    "color": palette["safe"],
+                    "line": {"width": 2.5, "color": palette["safe"]},
+                },
+                name="Selected exit",
+                hovertemplate=f"Selected Exit: {route_result.selected_exit}<extra></extra>",
+            )
+        )
+    # Non-color hazard/uncertainty indicator overlay so status never relies on color alone
+    alert_marker_specs = (
+        ("HIGH", "octagon", "HIGH hazard alert", 3.4, -2.8),
+        ("MEDIUM", "triangle-up", "MEDIUM hazard caution", 3.4, -2.8),
+        ("UNRELIABLE", "triangle-down", "Unreliable sensor data", -3.4, 2.8),
+    )
+    for target_status, symbol_name, hover_desc, dx_off, dy_off in alert_marker_specs:
+        flagged = [
+            node_id
+            for node_id in node_ids
+            if status_by_location.get(node_id) == target_status
+        ]
+        if flagged:
+            figure.add_trace(
+                go.Scatter(
+                    x=[graph.nodes[nid]["coordinates"]["x"] + dx_off for nid in flagged],
+                    y=[graph.nodes[nid]["coordinates"]["y"] + dy_off for nid in flagged],
+                    customdata=flagged,
+                    mode="markers",
+                    marker={
+                        "symbol": symbol_name,
+                        "size": 9,
+                        "color": hazard_colors[target_status],
+                        "line": {"width": 1, "color": palette["background"]},
+                    },
+                    showlegend=False,
+                    hovertemplate=f"%{{customdata}}: {hover_desc}<extra></extra>",
+                )
+            )
     if route_result is not None:
         blocked_node_reasons = {
             **route_result.blocked_locations,
@@ -1208,10 +1347,10 @@ def create_floor_plan_figure(
             court = metadata["coordinates"]
             figure.add_annotation(
                 x=court["x"],
-                y=court["y"] - 10,
-                text=metadata["name"].upper(),
+                y=court["y"] - 8,
+                text="<br>".join(str(metadata["name"]).upper().split()) if len(str(metadata["name"])) > 14 else str(metadata["name"]).upper(),
                 showarrow=False,
-                font={"size": 11, "color": palette["map_courtyard_text"]},
+                font={"size": 9, "color": palette["map_courtyard_text"]},
             )
     figure.update_layout(
         height=700,
@@ -1286,6 +1425,7 @@ def render_scenario_controls(
     )
     rejected_readings = tuple(st.session_state.get("scenario_rejected_readings", ()))
     reading_overrides = dict(st.session_state.get("scenario_reading_overrides", {}))
+    sim_session_id = st.session_state.get("_sim_session_id")
     if apply_selected or restore_normal:
         scenario = "normal" if restore_normal else selected_scenario
         target_location = (
@@ -1306,6 +1446,7 @@ def render_scenario_controls(
                 scenario,
                 step=step,
                 target_location=target_location,
+                session_id=sim_session_id,
             )
         except ValueError as error:
             st.error(f"Could not apply the scenario: {error}")
@@ -1325,6 +1466,14 @@ def render_scenario_controls(
             st.session_state["scenario_rejected_readings"] = rejected_readings
             st.session_state["scenario_reading_overrides"] = reading_overrides
             _clear_demo_state()
+            if restore_normal:
+                _reset_runtime_blockages()
+                st.session_state["_pending_ui_sync"] = {
+                    "demo_scenario_choice": "normal_operation",
+                    "scenario_selection": "normal",
+                    "scenario_target_location": _AUTO_TARGET_OPTION,
+                    "scenario_escalation_step": 0,
+                }
             if restore_normal or scenario not in _PROGRESSIVE_SCENARIOS:
                 st.session_state["simulation_step"] = _next_non_frozen_step(step)
             if scenario == "no_safe_route" and "R01" in graph:
@@ -1332,11 +1481,16 @@ def render_scenario_controls(
             target_note = (
                 f" at {result.target_location}" if result.target_location else ""
             )
-            st.success(
+            st.session_state["_scenario_toast"] = (
                 f"Applied SIMULATED scenario: {SIMULATION_SCENARIOS[scenario]}"
                 f"{target_note}. Accepted {result.accepted_count}; rejected "
                 f"{len(result.rejected_readings)}."
             )
+            if restore_normal:
+                st.rerun()
+    scenario_toast = st.session_state.get("_scenario_toast")
+    if isinstance(scenario_toast, str) and scenario_toast:
+        st.success(scenario_toast)
 
     active_scenario = st.session_state.get("active_scenario")
     if active_scenario and not database_path.exists():
@@ -1407,6 +1561,7 @@ def render_sensor_dashboard(
     communication_status: Mapping[str, str] | None = None,
     *,
     theme: str = "Dark",
+    session_id: str | None = None,
 ) -> None:
     """Render source-separated values, health filtering, warnings, and history."""
     st.header("Sensor monitoring")
@@ -1613,6 +1768,7 @@ def render_sensor_dashboard(
             selected_sensor,
             sensor_registry=sensor_registry,
             source=source,
+            session_id=session_id,
         )
     except (OSError, sqlite3.Error) as error:
         st.error(f"Could not load sensor history from SQLite: {error}")
@@ -1657,8 +1813,8 @@ def get_anomaly_detector() -> Member1AnomalyDetector:
 
 @st.cache_resource
 def get_hazard_classifier() -> MlHazardClassifier:
-    """Cache the provisional ML hazard classifier until Member 2's adapter is supplied."""
-    return MlHazardClassifier()
+    """Cache the standardized hazard classifier (currently provisional until Member 2 submits)."""
+    return load_hazard_classifier()
 
 
 @st.cache_resource
@@ -1742,7 +1898,10 @@ def render_operating_mode_controls(
     st.caption(
         "Connection: "
         f"{snapshot.connection_status} · Last received message: "
-        f"{snapshot.last_message_received_at or 'None'}"
+        f"{snapshot.last_message_received_at or 'None'} · "
+        f"Packets: accepted={getattr(snapshot, 'accepted_count', 0)}, "
+        f"duplicate={getattr(snapshot, 'duplicate_count', 0)}, "
+        f"rejected={getattr(snapshot, 'rejected_count', 0)}"
     )
     st.caption("Use Refresh hardware status to display newly received MQTT messages.")
     if snapshot.last_error:
@@ -1831,8 +1990,15 @@ def render_exit_indicator_output(
             )
         )
         if command.state == "NO_SAFE_ROUTE":
-            st.error("NO SAFE ROUTE — do not follow a route recommendation.")
-        elif command.state == "COMMUNICATION_FAILURE":
+            st.error(
+                "NO ELIGIBLE ROUTE IDENTIFIED (NO SAFE ROUTE) — No path satisfies current "
+                "constraints. This academic prototype must not direct actual emergency evacuation."
+            )
+        elif command.state == "CONDITIONAL_ROUTE":
+            st.warning(
+                f"CONDITIONAL ROUTE — {command.detail}"
+            )
+        elif command.state in {"DATA_UNAVAILABLE", "COMMUNICATION_FAILURE"}:
             st.warning(command.detail)
         elif route_result is not None and route_result.available:
             st.markdown("**Recommended path**")
@@ -1841,15 +2007,22 @@ def render_exit_indicator_output(
             st.warning("Route information is not currently available.")
         if command.state not in {"NO_SAFE_ROUTE", "COMMUNICATION_FAILURE"}:
             st.caption(command.detail)
+        hardware_ack = (
+            "Confirmed physical acknowledgement: Not verified (MQTT disconnected)."
+            if mode == "HARDWARE" and (receiver_snapshot is None or not receiver_snapshot.connected)
+            else "Confirmed physical acknowledgement: Pending/not instrumented (simulated indicator adapter only)."
+        )
         st.caption(
-            "Simulated indicator state only; no physical LED is configured or verified."
+            f"Simulated indicator command state only · {hardware_ack}"
         )
 
 
 def render_intelligence_dashboard(
     intelligence_outputs: list[IntelligenceOutput],
+    latest_readings: Mapping[str, Mapping[str, object]] | None = None,
+    theme: str = "Dark",
 ) -> None:
-    """Display hazard, statistical anomaly, and reliability as separate results."""
+    """Display hazard, statistical anomaly, reliability, model health, and explainability."""
     st.header("Environmental intelligence")
     hazard_classifier = get_hazard_classifier()
     hazard_eval = getattr(hazard_classifier, "evaluation", None)
@@ -1908,6 +2081,72 @@ def render_intelligence_dashboard(
     )
     if eval_notes:
         st.caption(" · ".join(eval_notes))
+
+    # Model health monitoring & standardized validation metrics (Features C & D)
+    health_entries = []
+    if hasattr(anomaly_detector, "health_status"):
+        health_entries.append(anomaly_detector.health_status())
+    if hasattr(hazard_classifier, "health_status"):
+        health_entries.append(hazard_classifier.health_status())
+    with st.expander("Model health & synthetic evaluation metrics", expanded=False):
+        if health_entries:
+            health_rows = [
+                {
+                    "Component": item.component,
+                    "Model": item.model_name,
+                    "Version": item.model_version,
+                    "Lifecycle State": item.lifecycle_status,
+                    "Last Latency (ms)": (
+                        f"{item.last_latency_ms:.2f}"
+                        if item.last_latency_ms is not None
+                        else "Not yet run"
+                    ),
+                    "Last Success (UTC)": item.last_success_at or "Not yet run",
+                    "Fallback Reason": item.failure_reason or "None",
+                    "Validation Scope": item.validation_note,
+                }
+                for item in health_entries
+            ]
+            st.dataframe(
+                _themed_dataframe(pd.DataFrame(health_rows), theme=theme),
+                hide_index=True,
+                width="stretch",
+            )
+        if hazard_eval is not None and getattr(hazard_eval, "per_class_metrics", None):
+            st.markdown("**Provisional hazard classifier — Synthetic held-out class metrics**")
+            cls_rows = [
+                {
+                    "Class": label,
+                    "Precision": f"{vals['precision']:.3f}",
+                    "Recall": f"{vals['recall']:.3f}",
+                    "F1-Score": f"{vals['f1']:.3f}",
+                    "Support": int(vals["support"]),
+                }
+                for label, vals in hazard_eval.per_class_metrics.items()
+            ]
+            c_left, c_right = st.columns(2)
+            c_left.dataframe(
+                _themed_dataframe(pd.DataFrame(cls_rows), theme=theme),
+                hide_index=True,
+                width="stretch",
+            )
+            cm = getattr(hazard_eval, "confusion_matrix", {})
+            if cm:
+                cm_rows = [
+                    {"Actual \\ Predicted": actual, **preds}
+                    for actual, preds in cm.items()
+                ]
+                c_right.markdown("**Confusion matrix (Synthetic test split)**")
+                c_right.dataframe(
+                    _themed_dataframe(pd.DataFrame(cm_rows), theme=theme),
+                    hide_index=True,
+                    width="stretch",
+                )
+        st.caption(
+            "Validation disclosure: Metrics above reflect synthetic calibration/test data only. "
+            "No physical experimental validation has been conducted."
+        )
+
     if hazard_is_fallback:
         st.warning(
             f"Fallback hazard classifier is active ({active_hazard_name}). "
@@ -1960,6 +2199,21 @@ def render_intelligence_dashboard(
                     f"Classifier: {output.hazard_classifier_name} ({hazard_source})"
                 )
             hazard_column.write(output.hazard_reason)
+            reading_row = (
+                latest_readings.get(output.sensor_id)
+                if latest_readings is not None
+                else None
+            )
+            if reading_row is not None and output.data_available:
+                hazard_column.caption(
+                    f"Inputs vs thresholds — Smoke: {float(reading_row.get('smoke', 0)):g} "
+                    f"(Med {HAZARD_THRESHOLDS['smoke_medium']:g} / High {HAZARD_THRESHOLDS['smoke_high']:g}) · "
+                    f"AQ: {float(reading_row.get('air_quality', 0)):g} "
+                    f"(Med {HAZARD_THRESHOLDS['air_quality_medium']:g} / High {HAZARD_THRESHOLDS['air_quality_high']:g}) · "
+                    f"Temp: {float(reading_row.get('temperature', 0)):g}°C "
+                    f"(Med {HAZARD_THRESHOLDS['temperature_medium']:g} / High {HAZARD_THRESHOLDS['temperature_high']:g}) · "
+                    f"Hum: {float(reading_row.get('humidity', 0)):g}%"
+                )
             anomaly_text = f"Anomaly: {output.anomaly_status}"
             if output.anomaly_score is not None:
                 if output.anomaly_threshold is not None:
@@ -2290,6 +2544,7 @@ def render_scenario_demonstration_centre(
         )
 
         previous_route = st.session_state.get("_last_route_snapshot")
+        sim_session_id = st.session_state.get("_sim_session_id")
         if start_clicked or reset_clicked or restore_clicked:
             try:
                 if reset_clicked or restore_clicked:
@@ -2299,6 +2554,7 @@ def render_scenario_demonstration_centre(
                         sensor_registry,
                         "normal_operation",
                         step=st.session_state.get("simulation_step", 1),
+                        session_id=sim_session_id,
                     )
                     execution = DemoExecutionResult(
                         scenario_id=execution.scenario_id,
@@ -2337,6 +2593,7 @@ def render_scenario_demonstration_centre(
                         blockage_target=demo_blockage,
                         failure_mode=demo_failure_mode,
                         combined_preset=demo_combined_preset,
+                        session_id=sim_session_id,
                     )
                     action_kind = "started"
             except ValueError as error:
@@ -2352,9 +2609,14 @@ def render_scenario_demonstration_centre(
                     previous_route,
                     action_kind=action_kind,
                 )
-                unavailable_sensor_ids = execution.unavailable_sensor_ids
-                rejected_readings = execution.rejected_readings
-                reading_overrides = dict(execution.reading_overrides)
+                if reset_clicked or restore_clicked:
+                    st.session_state["_pending_ui_sync"] = {
+                        "demo_scenario_choice": "normal_operation",
+                        "scenario_selection": "normal",
+                        "scenario_target_location": _AUTO_TARGET_OPTION,
+                        "scenario_escalation_step": 0,
+                    }
+                st.rerun()
 
         active_demo_id = st.session_state.get("demo_active_scenario")
         context = st.session_state.get("demo_scenario_context")
@@ -2383,6 +2645,7 @@ def render_scenario_demonstration_centre(
                         step=st.session_state.get("simulation_step", 1),
                         stage=next_stage,
                         target_location=escalate_target,
+                        session_id=sim_session_id,
                     )
                 except (ValueError, OSError, sqlite3.Error) as error:
                     st.error(f"Could not advance escalation stage: {error}")
@@ -2392,11 +2655,7 @@ def render_scenario_demonstration_centre(
                         previous_route,
                         action_kind=f"stage {next_stage}",
                     )
-                    unavailable_sensor_ids = execution.unavailable_sensor_ids
-                    rejected_readings = execution.rejected_readings
-                    reading_overrides = dict(execution.reading_overrides)
-                    context = st.session_state.get("demo_scenario_context")
-                    current_stage = next_stage
+                    st.rerun()
             progress_slot.progress(
                 current_stage / total_stages,
                 text=_ESCALATION_STAGE_NAMES[current_stage - 1],
@@ -2527,15 +2786,22 @@ def render_demo_feedback(
         # Concise outcome banner
         if route_result is not None and not route_result.available:
             st.error(
-                f"Scenario outcome (SIMULATED): NO SAFE ROUTE AVAILABLE from "
-                f"{route_result.start_location}. Immediate shelter-in-place / external "
-                "intervention required."
+                f"Scenario outcome (SIMULATED): NO ELIGIBLE ROUTE IDENTIFIED "
+                f"(NO SAFE ROUTE AVAILABLE from {route_result.start_location}) — "
+                "No path satisfies the current simulation constraints. This academic "
+                "prototype must not be used to direct actual emergency evacuation."
             )
         elif is_reset or context.get("scenario_id") == "normal_operation":
-            st.success(
-                f"Scenario outcome (SIMULATED): Normal building operation active — "
-                f"route to {route_result.selected_exit if route_result else 'exit'} available."
-            )
+            if route_result is not None and route_result.route_status == "CONDITIONAL_ROUTE":
+                st.warning(
+                    f"Scenario outcome (SIMULATED): Normal scenario active — conditional route "
+                    f"to {route_result.selected_exit} (corridors unassessed)."
+                )
+            else:
+                st.success(
+                    f"Scenario outcome (SIMULATED): Normal building operation active — "
+                    f"route to {route_result.selected_exit if route_result else 'exit'} available."
+                )
         else:
             st.warning(
                 f"Scenario outcome (SIMULATED): {context.get('label')} active — "
@@ -2748,16 +3014,22 @@ def render_environmental_monitoring(
     reading_overrides: Mapping[str, Mapping[str, object]],
     source: DataSource,
     theme: str,
+    session_id: str | None = None,
 ) -> None:
-    """Render Plotly environmental time-series and room-wise comparison charts."""
+    """Render Plotly environmental time-series and normalized room comparison charts."""
     st.header("Environmental monitoring")
     st.caption(
         "Time-series trends and threshold reference lines from stored "
-        f"{source} readings (experimental demonstration units; not calibrated)."
+        f"{source} readings (experimental demonstration units; UTC timestamps)."
     )
     palette = _THEME_TOKENS.get(theme, _THEME_TOKENS["Dark"])
     try:
-        all_readings = load_sensor_readings(database_path, source=source)
+        all_readings = load_sensor_readings(
+            database_path,
+            source=source,
+            session_id=session_id,
+            limit=2000,
+        )
     except (OSError, sqlite3.Error) as error:
         st.error(f"Could not load environmental history from SQLite: {error}")
         return
@@ -2776,14 +3048,31 @@ def render_environmental_monitoring(
         key="env_time_window",
     )
     sensor_options = sorted(sensor_registry)
+    st.session_state.setdefault("env_sensor_filter", list(sensor_options))
     selected_sensors = filter_col2.multiselect(
         "Filter sensors / rooms",
         options=sensor_options,
-        default=sensor_options,
         format_func=lambda sid: f"{sid} · {sensor_registry[sid]}",
         key="env_sensor_filter",
     )
-    active_sensors = set(selected_sensors) if selected_sensors else set(sensor_options)
+    active_sensors = set(selected_sensors)
+    if not active_sensors:
+        st.info(
+            "No sensors are currently selected. Select one or more sensors above "
+            "or restore all configured sensors to display charts."
+        )
+        if st.button("Select all sensors", key="env_select_all_sensors"):
+            st.session_state["_pending_ui_sync"] = {"env_sensor_filter": list(sensor_options)}
+            st.rerun()
+        return
+
+    if len(active_sensors) == len(sensor_options):
+        st.caption(f"Filter status: All Sensors ({len(sensor_options)}/{len(sensor_options)}) selected.")
+    else:
+        st.caption(
+            f"Filter status: {len(active_sensors)}/{len(sensor_options)} sensors selected "
+            f"({', '.join(sorted(active_sensors))})."
+        )
 
     now_utc = datetime.now(timezone.utc)
     cutoff_map = {
@@ -2828,6 +3117,9 @@ def render_environmental_monitoring(
         for idx, (field, title, med_key, high_key) in enumerate(metrics_spec):
             fig = go.Figure()
             for trace_idx, (label, group) in enumerate(df.groupby("label", sort=True)):
+                if len(group) > 250:
+                    stride = max(1, len(group) // 250)
+                    group = group.iloc[::stride]
                 trace_color = series_palette[trace_idx % len(series_palette)]
                 fig.add_trace(
                     go.Scatter(
@@ -2916,19 +3208,29 @@ def render_environmental_monitoring(
                 key=f"env_chart_{field}",
             )
 
-    # Room-wise current comparison across monitored locations
+    # Normalized Room-wise comparison (% of medium threshold for smoke/AQ/temp; % for humidity)
     if display_readings:
-        comp_rows = [
-            {
-                "Room": f"{reading['room_id']} ({sid})",
-                "Smoke": float(reading["smoke"]),
-                "Air quality": float(reading["air_quality"]),
-                "Temperature": float(reading["temperature"]),
-                "Humidity": float(reading["humidity"]),
-            }
-            for sid, reading in sorted(display_readings.items())
-            if sid in active_sensors
-        ]
+        comp_rows = []
+        for sid, reading in sorted(display_readings.items()):
+            if sid not in active_sensors:
+                continue
+            smoke_v = float(reading["smoke"])
+            aq_v = float(reading["air_quality"])
+            temp_v = float(reading["temperature"])
+            hum_v = float(reading["humidity"])
+            comp_rows.append(
+                {
+                    "Room": f"{reading['room_id']} ({sid})",
+                    "Smoke": round(100.0 * smoke_v / HAZARD_THRESHOLDS["smoke_medium"], 1),
+                    "Air quality": round(100.0 * aq_v / HAZARD_THRESHOLDS["air_quality_medium"], 1),
+                    "Temperature": round(100.0 * temp_v / HAZARD_THRESHOLDS["temperature_medium"], 1),
+                    "Humidity": round(hum_v, 1),
+                    "Smoke_raw": f"{smoke_v:.1f} demo units",
+                    "Air quality_raw": f"{aq_v:.1f} demo units",
+                    "Temperature_raw": f"{temp_v:.1f} °C",
+                    "Humidity_raw": f"{hum_v:.1f} %RH",
+                }
+            )
         if comp_rows:
             comp_df = pd.DataFrame(comp_rows)
             grid_color = _hex_to_rgba(palette["border"], 0.65)
@@ -2943,23 +3245,35 @@ def render_environmental_monitoring(
                     go.Bar(
                         x=comp_df["Room"],
                         y=comp_df[field],
-                        name=field,
+                        customdata=comp_df[f"{field}_raw"],
+                        name=f"{field} ({'%RH' if field == 'Humidity' else '% Med Thr'})",
                         marker_color=color,
-                        hovertemplate=f"<b>%{{x}}</b><br>{field}: %{{y:.2f}} demo units<extra></extra>",
+                        hovertemplate=(
+                            f"<b>%{{x}}</b><br>{field}: %{{y:.1f}}% "
+                            "(Raw: %{customdata})<extra></extra>"
+                        ),
                     )
                 )
+            comp_fig.add_hline(
+                y=100.0,
+                line_dash="dot",
+                line_color=palette["warning"],
+                annotation_text="100% Medium Threshold",
+                annotation_position="top right",
+                annotation_font={"color": palette["warning"], "size": 10},
+            )
             comp_fig.update_layout(
                 title={
-                    "text": "Latest reading comparison by room (demo units)",
+                    "text": "Room comparison (% medium threshold)",
                     "x": 0.01,
                     "xanchor": "left",
                     "y": 0.97,
                     "yanchor": "top",
-                    "font": {"size": 14, "color": palette["text"]},
+                    "font": {"size": 13, "color": palette["text"]},
                 },
                 barmode="group",
                 height=370,
-                margin={"l": 60, "r": 18, "t": 48, "b": 104},
+                margin={"l": 56, "r": 18, "t": 54, "b": 108},
                 plot_bgcolor=palette["background"],
                 paper_bgcolor=palette["surface"],
                 font={"color": palette["text"], "size": 11, "family": "Inter, Segoe UI, system-ui, sans-serif"},
@@ -2970,7 +3284,7 @@ def render_environmental_monitoring(
                 },
                 xaxis={"automargin": True, "tickangle": -15, "zeroline": False},
                 yaxis={
-                    "title": "Value (demo units)",
+                    "title": "% Med. threshold",
                     "automargin": True,
                     "gridcolor": grid_color,
                     "zeroline": False,
@@ -2997,13 +3311,17 @@ def render_routing_dashboard(
     graph: nx.Graph | None,
     intelligence_outputs: list[IntelligenceOutput],
     precomputed_route: HazardAwareRoute | None = None,
+    *,
+    alt_route: HazardAwareRoute | None = None,
+    multi_room_routes: list[HazardAwareRoute] | None = None,
+    theme: str = "Dark",
 ) -> HazardAwareRoute | None:
-    """Recalculate route guidance from the current intelligence on each run."""
+    """Recalculate or render atomic route guidance from the current snapshot."""
     st.markdown('<div class="se-evac-panel"></div>', unsafe_allow_html=True)
     st.header("Evacuation guidance")
     st.caption(
         "Routes use current sensor intelligence and schematic demonstration "
-        "costs (not travel-time estimates or certified life-safety guidance)."
+        "costs (not physical distances, travel-time estimates, or certified life-safety guidance)."
     )
     if graph is None:
         st.info("Routing is unavailable until a valid building model is loaded.")
@@ -3079,41 +3397,113 @@ def render_routing_dashboard(
             return None
 
     if result.available:
-        st.success(f"SAFE ROUTE AVAILABLE · Recommended exit: {result.selected_exit}")
+        status_badge = getattr(result, "route_status", "ROUTE_AVAILABLE")
+        if status_badge == "CONDITIONAL_ROUTE":
+            st.warning(
+                f"CONDITIONAL ROUTE · Candidate exit: {result.selected_exit} "
+                "(environmental uncertainty or unassessed locations present)"
+            )
+        else:
+            st.success(
+                f"ROUTE AVAILABLE · Recommended exit: {result.selected_exit}"
+            )
         route_column, cost_column = st.columns(2)
-        route_column.write(f"Origin: **{result.start_location}**")
+        route_column.write(f"Origin: **{result.start_location}** (`{status_badge}`)")
         route_column.write(" → ".join(result.route_nodes))
         cost_column.metric(
-            "Demonstration route cost",
+            "Schematic route cost",
             f"{result.total_cost:.2f}" if result.total_cost is not None else "Unavailable",
         )
+        flags: list[str] = []
+        if getattr(result, "origin_uncertain", False):
+            flags.append("Origin telemetry unreliable/unavailable")
+        if getattr(result, "rerouted_from_hazard", False):
+            flags.append("Rerouted around hazard")
+        if getattr(result, "rerouted_from_blockage", False):
+            flags.append("Rerouted around blockage")
+        if flags:
+            st.caption("Route attributes: " + " · ".join(flags))
         st.write(result.explanation)
+        if getattr(result, "uncertainty_reasons", ()):
+            st.caption(
+                "Uncertainty disclosure: " + " ".join(result.uncertainty_reasons)
+            )
 
-        # Compute alternative route by temporarily excluding the primary selected exit.
-        if result.selected_exit is not None:
+        resolved_alt = alt_route
+        if resolved_alt is None and result.selected_exit is not None:
             try:
                 alt_graph = apply_runtime_blockages(
                     runtime_graph,
                     blocked_exits=[result.selected_exit],
                 )
-                alt_route = find_hazard_aware_route(
+                resolved_alt = find_hazard_aware_route(
                     alt_graph,
                     selected_start,
                     intelligence_outputs,
                 )
             except ValueError:
-                alt_route = None
-            if alt_route is not None and alt_route.available:
-                st.info(
-                    f"Alternative route (if {result.selected_exit} becomes unavailable): "
-                    f"**{alt_route.selected_exit}** (cost {alt_route.total_cost:.2f}) — "
-                    + " → ".join(alt_route.route_nodes)
-                )
-            else:
-                st.caption("No alternative exit route is currently available.")
+                resolved_alt = None
+        if resolved_alt is not None and resolved_alt.available:
+            st.info(
+                f"Alternative route (if {result.selected_exit} becomes unavailable): "
+                f"**{resolved_alt.selected_exit}** (schematic cost {resolved_alt.total_cost:.2f}, "
+                f"status `{getattr(resolved_alt, 'route_status', 'ROUTE_AVAILABLE')}`) — "
+                + " → ".join(resolved_alt.route_nodes)
+            )
+        else:
+            st.caption("No alternative exit route is currently available.")
     else:
-        st.error(f"NO SAFE ROUTE AVAILABLE (origin: {result.start_location})")
+        st.error(
+            f"NO ELIGIBLE ROUTE IDENTIFIED (NO SAFE ROUTE AVAILABLE from {result.start_location}) — "
+            "No path satisfies the current simulation constraints. "
+            "This academic prototype must not be used to direct actual emergency evacuation."
+        )
         st.write(result.explanation)
+
+    matrix_routes = (
+        multi_room_routes
+        if multi_room_routes is not None
+        else compute_multi_room_routes(runtime_graph, intelligence_outputs)
+    )
+    if matrix_routes:
+        with st.expander(f"Multi-room route analysis ({len(matrix_routes)} monitored/egress spaces)", expanded=False):
+            palette_m = _THEME_TOKENS.get(theme, _THEME_TOKENS["Dark"])
+            th_bg = palette_m["surface_secondary"]
+            bd = palette_m["border"]
+            tx = palette_m["text"]
+            mt = palette_m["muted"]
+            rows_html = []
+            for r in matrix_routes:
+                st_str = getattr(r, "route_status", "ROUTE_AVAILABLE" if r.available else "NO_ELIGIBLE_ROUTE")
+                cost_str = f"{r.total_cost:.2f}" if r.total_cost is not None else "—"
+                reroute_str = (
+                    "Hazard & Blockage"
+                    if getattr(r, "rerouted_from_hazard", False) and getattr(r, "rerouted_from_blockage", False)
+                    else "Hazard"
+                    if getattr(r, "rerouted_from_hazard", False)
+                    else "Blockage"
+                    if getattr(r, "rerouted_from_blockage", False)
+                    else "Direct"
+                )
+                path_str = " → ".join(r.route_nodes) if r.route_nodes else "Unavailable"
+                rows_html.append(
+                    f"<tr><td><b>{html.escape(r.start_location)}</b></td>"
+                    f"<td><code>{html.escape(st_str)}</code></td>"
+                    f"<td>{html.escape(r.selected_exit or 'None')}</td>"
+                    f"<td>{cost_str}</td>"
+                    f"<td>{html.escape(reroute_str)}</td>"
+                    f"<td style='color:{mt};font-size:0.78rem'>{html.escape(path_str)}</td></tr>"
+                )
+            st.markdown(
+                f"<div style='overflow-x:auto;max-height:280px;border:1px solid {bd};border-radius:8px'>"
+                f"<table style='width:100%;border-collapse:collapse;font-size:0.82rem;color:{tx}'>"
+                f"<thead><tr style='background:{th_bg};text-align:left'>"
+                f"<th style='padding:6px 8px'>Origin</th><th style='padding:6px 8px'>Status</th>"
+                f"<th style='padding:6px 8px'>Exit</th><th style='padding:6px 8px'>Cost</th>"
+                f"<th style='padding:6px 8px'>Mode</th><th style='padding:6px 8px'>Path</th>"
+                f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table></div>",
+                unsafe_allow_html=True,
+            )
 
     with st.expander("Blocked, avoided, and unassessed locations"):
         avoided_anything = False
@@ -3152,7 +3542,7 @@ def render_command_header(
         active_state = "OFFLINE MONITOR"
         state_color = palette["muted"]
     elif route_result is not None and not route_result.available:
-        active_state = "NO SAFE ROUTE"
+        active_state = "NO ELIGIBLE ROUTE"
         state_color = palette["critical"]
     elif state_summary and state_summary.get("active_hazards"):
         active_state = "HAZARD DETECTED"
@@ -3164,12 +3554,15 @@ def render_command_header(
     ):
         active_state = "DEGRADED TELEMETRY"
         state_color = palette["warning"]
+    elif route_result is not None and getattr(route_result, "route_status", None) == "CONDITIONAL_ROUTE":
+        active_state = "CONDITIONAL ROUTE"
+        state_color = palette["warning"]
     else:
         active_state = "NORMAL MONITORING"
         state_color = palette["safe"]
     health_label = (
         "DEGRADED"
-        if active_state in {"OFFLINE MONITOR", "NO SAFE ROUTE", "DEGRADED TELEMETRY"}
+        if active_state in {"OFFLINE MONITOR", "NO ELIGIBLE ROUTE", "DEGRADED TELEMETRY"}
         else "OPERATIONAL"
     )
     active_hazards = len(state_summary.get("active_hazards", set())) if state_summary else "—"
@@ -3221,11 +3614,20 @@ def render_operational_kpis(
             ]
         )
     evacuation_state = (
-        "NO SAFE ROUTE"
+        "NO ELIGIBLE ROUTE"
         if route_result is not None and not route_result.available
-        else f"EXIT {route_result.selected_exit}"
-        if route_result is not None and route_result.available
+        else str(route_result.selected_exit)
+        if route_result is not None and route_result.available and route_result.selected_exit
         else "PENDING"
+    )
+    route_sublabel = (
+        "No valid path"
+        if evacuation_state == "NO ELIGIBLE ROUTE"
+        else "Conditional route"
+        if route_result is not None and getattr(route_result, "route_status", None) == "CONDITIONAL_ROUTE"
+        else "Route available"
+        if route_result is not None and route_result.available
+        else "Awaiting evaluation"
     )
     colors = palette or _THEME_TOKENS["Dark"]
     cards = (
@@ -3257,9 +3659,11 @@ def render_operational_kpis(
         (
             "EVACUATION GUIDANCE",
             evacuation_state,
-            "Current route decision",
+            route_sublabel,
             colors["critical"]
-            if evacuation_state == "NO SAFE ROUTE"
+            if evacuation_state == "NO ELIGIBLE ROUTE"
+            else colors["warning"]
+            if route_sublabel == "Conditional route"
             else colors["nav"]
             if route_result is not None and route_result.available
             else colors["muted"],
@@ -3365,7 +3769,7 @@ def _latest_reading_label(readings: Mapping[str, Mapping[str, object]]) -> str:
             latest = parsed
     if latest is None:
         return "No readings"
-    return latest.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    return latest.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 def record_dashboard_activity(
@@ -3377,7 +3781,7 @@ def record_dashboard_activity(
     connection_status: str,
 ) -> list[dict[str, str]]:
     """Track only newly observed session events; never synthesize history."""
-    now_label = datetime.now().astimezone().strftime("%H:%M:%S")
+    now_label = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     previous = st.session_state.get("_dashboard_activity_state")
     anomalous_locs = tuple(
         sorted(o.location_id for o in intelligence_outputs if o.anomaly_status == "ANOMALOUS")
@@ -3553,8 +3957,11 @@ def main() -> None:
     _render_dashboard()
 
 
-@st.fragment(run_every="4s")
 def _render_dashboard() -> None:
+    pending_sync = st.session_state.pop("_pending_ui_sync", None)
+    if isinstance(pending_sync, Mapping):
+        for sync_key, sync_val in pending_sync.items():
+            st.session_state[sync_key] = sync_val
     st.session_state.setdefault("ui_theme", "Dark")
     theme = st.session_state["ui_theme"]
     if theme not in _THEME_TOKENS:
@@ -3594,6 +4001,7 @@ def _render_dashboard() -> None:
             background-color: var(--se-background);
             color: var(--se-text);
             font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+            overflow-x: hidden;
         }}
         header[data-testid="stHeader"],
         [data-testid="stAppHeader"],
@@ -3821,22 +4229,37 @@ def _render_dashboard() -> None:
         h3 {{ font-size: 1.04rem; font-weight: 600; }}
         [data-testid="stVerticalBlock"] {{ gap: 0.6rem; }}
         [data-testid="stExpander"],
-        [data-testid="stExpander"] details {{
-            border: 1px solid var(--se-border) !important;
+        [data-testid="stExpander"] details,
+        [data-testid="stExpanderDetails"] {{
+            border: 1px solid {palette["border"]} !important;
             border-radius: var(--se-radius) !important;
-            background: var(--se-surface) !important;
+            background-color: {palette["surface"]} !important;
+            color: {palette["text"]} !important;
             box-shadow: var(--se-shadow);
         }}
         [data-testid="stExpander"] summary,
         [data-testid="stExpander"] summary:hover,
-        [data-testid="stExpander"] summary:focus {{
-            background-color: var(--se-surface) !important;
-            color: var(--se-text) !important;
+        [data-testid="stExpander"] summary:focus,
+        [data-testid="stExpander"] summary > div,
+        [data-testid="stExpander"] summary span {{
+            background-color: {palette["surface"]} !important;
+            color: {palette["text"]} !important;
             border-radius: var(--se-radius);
         }}
         [data-testid="stExpander"] summary p {{
-            color: var(--se-text) !important;
+            color: {palette["text"]} !important;
             font-weight: 600;
+        }}
+        [data-testid="stExpander"] summary svg {{
+            fill: {palette["muted"]} !important;
+            color: {palette["muted"]} !important;
+        }}
+        code, [data-testid="stMarkdownContainer"] code {{
+            background-color: {palette["surface_secondary"]} !important;
+            color: {palette["text"]} !important;
+            border: 1px solid {palette["border"]};
+            border-radius: 5px;
+            padding: 0.1em 0.35em;
         }}
         [data-testid="stDataFrame"] {{
             border: 1px solid var(--se-border);
@@ -3927,13 +4350,13 @@ def _render_dashboard() -> None:
         .se-kpi strong {{
             display: block;
             color: var(--se-text);
-            font-size: 1.24rem;
+            font-size: clamp(0.95rem, 1.35vw, 1.18rem);
             font-weight: 700;
             font-variant-numeric: tabular-nums;
             margin-top: 0.3rem;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
+            white-space: normal;
+            overflow-wrap: break-word;
+            line-height: 1.22;
         }}
         .se-kpi small {{
             color: var(--se-muted);
@@ -4160,6 +4583,15 @@ def _render_dashboard() -> None:
         @media (max-width: 680px) {{
             .se-kpi-strip {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
             .se-inspector-grid {{ grid-template-columns: 1fr; }}
+            [data-testid="stHorizontalBlock"] {{
+                flex-wrap: wrap !important;
+            }}
+        }}
+        @media (max-width: 480px) {{
+            .se-kpi-strip {{ grid-template-columns: 1fr; }}
+            .se-command-header {{ padding: 0.7rem 0.8rem; }}
+            .se-header-status > div {{ min-width: 110px; }}
+            .stButton > button {{ width: 100%; }}
         }}
         </style>
         """,
@@ -4190,6 +4622,7 @@ def _render_dashboard() -> None:
         database_path,
         sensor_registry,
     )
+    sim_session_id = st.session_state.get("_sim_session_id")
     if mode == "SIMULATION":
         source: DataSource = "SIMULATION"
         with st.expander("Simulation scenario controls", expanded=False):
@@ -4217,6 +4650,35 @@ def _render_dashboard() -> None:
                 database_path,
                 mode,
             )
+        if st.button(
+            "Initialize Demonstration (isolated fresh session)",
+            key="init_demo_session",
+            type="secondary",
+        ):
+            new_sid = sim_session_id or uuid.uuid4().hex[:12]
+            st.session_state["_sim_session_id"] = new_sid
+            _reset_runtime_blockages()
+            _clear_demo_state()
+            init_exec = execute_demo_scenario(
+                database_path,
+                graph,
+                sensor_registry,
+                "normal_operation",
+                step=st.session_state.get("simulation_step", 1),
+                session_id=new_sid,
+            )
+            _apply_demo_execution_to_session(
+                init_exec,
+                st.session_state.get("_last_route_snapshot"),
+                action_kind="initialized",
+            )
+            st.session_state["_pending_ui_sync"] = {
+                "demo_scenario_choice": "normal_operation",
+                "scenario_selection": "normal",
+                "scenario_target_location": _AUTO_TARGET_OPTION,
+                "scenario_escalation_step": 0,
+            }
+            st.rerun()
         communication_status = {
             sensor_id: "SIMULATED"
             for sensor_id in sensor_registry
@@ -4237,7 +4699,7 @@ def _render_dashboard() -> None:
             )
         st.info(
             "Scenario generation is disabled in HARDWARE and OFFLINE modes. "
-            "Switch to SIMULATION to run the Phase 6 demonstrations."
+            "Switch to SIMULATION to run the preset emergency demonstrations."
         )
         communication_status = (
             receiver_snapshot.sensor_status
@@ -4283,7 +4745,11 @@ def _render_dashboard() -> None:
         )
 
     try:
-        stored_readings = get_latest_sensor_readings(database_path, source=source)
+        stored_readings = get_latest_sensor_readings(
+            database_path,
+            source=source,
+            session_id=sim_session_id if source == "SIMULATION" else None,
+        )
         if mode == "SIMULATION":
             current_readings = effective_readings_for_intelligence(
                 stored_readings,
@@ -4319,6 +4785,7 @@ def _render_dashboard() -> None:
                 sensor_registry=sensor_registry,
                 limit=FROZEN_READING_REPEAT_COUNT,
                 source=source,
+                session_id=sim_session_id if source == "SIMULATION" else None,
             )
             current = current_readings.get(sensor_id)
             if history and current is not None and history[-1] == current:
@@ -4333,15 +4800,111 @@ def _render_dashboard() -> None:
         display_readings = {}
         current_readings = {}
         history_by_sensor = {}
+
+    anomaly_detector = get_anomaly_detector()
+    hazard_classifier = get_hazard_classifier()
     intelligence_outputs = build_intelligence_outputs(
         sensor_registry,
         current_readings,
-        get_anomaly_detector(),
+        anomaly_detector,
         reading_history=history_by_sensor,
-        hazard_classifier=get_hazard_classifier(),
+        hazard_classifier=hazard_classifier,
     )
-
     state_summary = summarize_sensor_states(intelligence_outputs)
+
+    next_version = int(st.session_state.get("_snapshot_version", 0)) + 1
+    st.session_state["_snapshot_version"] = next_version
+    locations = sorted(graph.nodes)
+    preferred_start = "R01" if "R01" in graph else locations[0]
+    chosen_start = st.session_state.get("route_start_location")
+    if not isinstance(chosen_start, str) or chosen_start not in graph:
+        chosen_start = preferred_start
+
+    demo_ctx = st.session_state.get("demo_scenario_context")
+    demo_stage = int(demo_ctx.get("stage", 1)) if isinstance(demo_ctx, Mapping) else 1
+    demo_total = int(demo_ctx.get("total_stages", 1)) if isinstance(demo_ctx, Mapping) else 1
+    demo_label = (
+        str(demo_ctx.get("label", ""))
+        if isinstance(demo_ctx, Mapping)
+        else SIMULATION_SCENARIOS.get(st.session_state.get("active_scenario", ""), "Idle")
+    )
+    indicator_adapter = st.session_state.get("_simulated_exit_indicator")
+    if not isinstance(indicator_adapter, SimulatedExitIndicatorAdapter):
+        indicator_adapter = SimulatedExitIndicatorAdapter()
+        st.session_state["_simulated_exit_indicator"] = indicator_adapter
+
+    snapshot: DashboardSnapshot = build_dashboard_snapshot(
+        version=next_version,
+        operating_mode=mode,
+        source=source,
+        session_id=sim_session_id,
+        demo_scenario_id=st.session_state.get("demo_active_scenario") or st.session_state.get("active_scenario"),
+        demo_scenario_label=demo_label,
+        escalation_stage=demo_stage,
+        escalation_total_stages=demo_total,
+        validated_readings=display_readings,
+        intelligence_outputs=intelligence_outputs,
+        state_summary=state_summary,
+        anomaly_health=anomaly_detector.health_status(),
+        hazard_health=hazard_classifier.health_status(),
+        base_graph=graph,
+        start_location=chosen_start,
+        blocked_exits=tuple(st.session_state.get("runtime_blocked_exits", ())),
+        blocked_passages=tuple(st.session_state.get("runtime_blocked_passages", ())),
+        indicator_adapter=indicator_adapter,
+        hardware_snapshot=receiver_snapshot,
+    )
+    runtime_graph = snapshot.runtime_graph
+    route_result = snapshot.route_result
+
+    # Maintain bounded read-only snapshot history for Feature B (Emergency Replay)
+    replay_sig = (
+        mode,
+        snapshot.demo_scenario_id,
+        snapshot.escalation_stage,
+        snapshot.blocked_exits,
+        snapshot.blocked_passages,
+        tuple(
+            (o.location_id, o.hazard_level, o.anomaly_status, o.sensor_reliability.status)
+            for o in intelligence_outputs
+        ),
+        route_result.route_status if route_result else None,
+        route_result.selected_exit if route_result else None,
+        route_result.route_nodes if route_result else (),
+    )
+    replay_hist = list(st.session_state.get("_snapshot_replay_history", ()))
+    if st.session_state.get("_last_replay_sig") != replay_sig:
+        replay_hist.append(
+            {
+                "version": snapshot.version,
+                "timestamp": snapshot.created_at_utc,
+                "mode": snapshot.operating_mode,
+                "scenario": snapshot.demo_scenario_label or "Idle",
+                "stage": f"{snapshot.escalation_stage}/{snapshot.escalation_total_stages}",
+                "origin": route_result.start_location if route_result else chosen_start,
+                "route_status": route_result.route_status if route_result else "DATA_UNAVAILABLE",
+                "exit": route_result.selected_exit if route_result else "None",
+                "path": " → ".join(route_result.route_nodes) if route_result and route_result.route_nodes else "None",
+                "blocked_exits": ", ".join(snapshot.blocked_exits) or "None",
+                "blocked_passages": ", ".join(snapshot.blocked_passages) or "None",
+                "active_hazards": ", ".join(sorted(state_summary["active_hazards"])) or "None",
+                "unreliable_locs": ", ".join(
+                    sorted(
+                        state_summary["stale"]
+                        | state_summary["unreliable_other"]
+                        | state_summary["no_current_data"]
+                    )
+                )
+                or "None",
+                "anomalies": ", ".join(
+                    sorted(o.location_id for o in intelligence_outputs if o.anomaly_status == "ANOMALOUS")
+                )
+                or "None",
+            }
+        )
+        st.session_state["_snapshot_replay_history"] = replay_hist[-30:]
+        st.session_state["_last_replay_sig"] = replay_sig
+
     if state_summary["conservative_hazards"]:
         st.caption(
             "Conservative hazards from untrusted/stale data (excluded from "
@@ -4356,17 +4919,12 @@ def _render_dashboard() -> None:
     ):
         st.warning(
             "Stored SIMULATION readings are stale historical records (>120s old) "
-            "and are not treated as current or healthy. Use 'Restore normal "
-            "conditions' above to append fresh normal readings without deleting "
-            "historical records."
+            "and are not treated as current or healthy. Click 'Initialize Demonstration' "
+            "above or use 'Restore normal conditions' to append fresh normal readings."
         )
     st.caption(
+        f"Snapshot {snapshot.snapshot_id} · {snapshot.created_at_utc} · "
         "Unassessed locations have no configured sensor and are not confirmed safe."
-    )
-
-    runtime_graph, route_result = current_dashboard_route(
-        graph,
-        intelligence_outputs,
     )
     if mode == "SIMULATION":
         render_demo_feedback(
@@ -4393,7 +4951,7 @@ def _render_dashboard() -> None:
                 route_result=route_result,
                 last_update=_latest_reading_label(display_readings),
                 sensor_connectivity=(
-                    "SIMULATION"
+                    f"SIMULATION{' (' + sim_session_id + ')' if sim_session_id else ''}"
                     if mode == "SIMULATION"
                     else "OFFLINE"
                     if mode == "OFFLINE"
@@ -4419,6 +4977,9 @@ def _render_dashboard() -> None:
             graph,
             intelligence_outputs,
             precomputed_route=route_result,
+            alt_route=snapshot.alternative_route,
+            multi_room_routes=snapshot.multi_room_routes,
+            theme=theme,
         )
         render_exit_indicator_output(route_result, mode, receiver_snapshot)
         render_intelligence_alerts(intelligence_outputs)
@@ -4437,11 +4998,12 @@ def _render_dashboard() -> None:
                 intelligence_outputs,
                 route_result,
                 theme=theme,
+                alt_route=snapshot.alternative_route,
             ),
             width="stretch",
             key="building_floor_plan",
             theme=None,
-            config={"displaylogo": False},
+            config={"displaylogo": False, "displayModeBar": True},
         )
         render_location_inspector(
             runtime_graph,
@@ -4479,6 +5041,7 @@ def _render_dashboard() -> None:
             reading_overrides,
             source,
             theme,
+            session_id=sim_session_id if source == "SIMULATION" else None,
         )
     with sensor_tab:
         render_sensor_dashboard(
@@ -4491,15 +5054,55 @@ def _render_dashboard() -> None:
             source,
             communication_status,
             theme=theme,
+            session_id=sim_session_id if source == "SIMULATION" else None,
         )
     with intelligence_tab:
-        render_intelligence_dashboard(intelligence_outputs)
+        render_intelligence_dashboard(
+            intelligence_outputs,
+            latest_readings=display_readings,
+            theme=theme,
+        )
     with activity_tab:
         st.header("Incident & activity timeline")
         st.caption(
             "Separates active session state changes from persisted historical "
-            "MQTT database events; no past events are fabricated."
+            "MQTT database events; includes read-only Snapshot Replay and report exports."
         )
+        rep_col1, rep_col2 = st.columns(2)
+        rep_col1.download_button(
+            "Download Simulation Report (CSV)",
+            data=simulation_report_csv(snapshot),
+            file_name=f"smartevac_report_{snapshot.snapshot_id}.csv",
+            mime="text/csv",
+            key="download_report_csv",
+        )
+        rep_col2.download_button(
+            "Download Simulation Report (PDF)",
+            data=simulation_report_pdf(snapshot),
+            file_name=f"smartevac_report_{snapshot.snapshot_id}.pdf",
+            mime="application/pdf",
+            key="download_report_pdf",
+        )
+        replay_frames = list(st.session_state.get("_snapshot_replay_history", ()))
+        if replay_frames:
+            with st.expander(f"Emergency Replay — Read-only snapshot history ({len(replay_frames)} recorded states)", expanded=False):
+                selected_idx = st.selectbox(
+                    "Replay state frame",
+                    options=list(range(len(replay_frames))),
+                    index=len(replay_frames) - 1,
+                    format_func=lambda idx: (
+                        f"Frame #{replay_frames[idx]['version']} · {replay_frames[idx]['timestamp']} · "
+                        f"{replay_frames[idx]['scenario']} ({replay_frames[idx]['route_status']})"
+                    ),
+                    key="replay_frame_index",
+                )
+                frame = replay_frames[selected_idx]
+                st.caption("Read-only inspection of recorded system state; does not modify active telemetry or SQLite.")
+                st.dataframe(
+                    _themed_dataframe(pd.DataFrame([frame]), theme=theme),
+                    hide_index=True,
+                    width="stretch",
+                )
         timeline_rows = list(activity_events)
         if mode in {"HARDWARE", "OFFLINE"}:
             try:

@@ -4,6 +4,7 @@ Scope: flags UNUSUAL COMBINATIONS of readings. It does NOT classify hazard level
 does NOT decide a sensor is faulty. Missing/stale/frozen/invalid checks stay in the
 existing SmartEvac layer; the range guard here only stops the model scoring garbage.
 """
+import json
 import math
 from functools import lru_cache
 from pathlib import Path
@@ -25,6 +26,23 @@ _REQUIRED_ARTIFACT_KEYS = (
 )
 
 
+def _check_metadata_sklearn_version(artifact_path: Path) -> None:
+    """Verify sibling model_info.json version before invoking pickle/joblib."""
+    info_path = artifact_path.parent / "model_info.json"
+    if not info_path.exists():
+        return
+    try:
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    expected_version = info.get("sklearn_version")
+    if isinstance(expected_version, str) and expected_version != sklearn.__version__:
+        raise RuntimeError(
+            f"Incompatible scikit-learn version: artifact built with {expected_version!r}, "
+            f"runtime has {sklearn.__version__!r}"
+        )
+
+
 @lru_cache(maxsize=1)
 def load_artifact(path: str | Path = MODEL_PATH) -> dict:
     """Lazily load and cache the Member 1 artifact, verifying sklearn compatibility."""
@@ -32,6 +50,7 @@ def load_artifact(path: str | Path = MODEL_PATH) -> dict:
     artifact_path = candidate if candidate.is_absolute() else _HERE / candidate
     if not artifact_path.exists():
         raise FileNotFoundError(f"Anomaly model artifact not found: {artifact_path}")
+    _check_metadata_sklearn_version(artifact_path)
     artifact = joblib.load(artifact_path)
     if not isinstance(artifact, dict):
         raise ValueError("Anomaly model artifact must be a mapping")
@@ -44,6 +63,8 @@ def load_artifact(path: str | Path = MODEL_PATH) -> dict:
             f"Incompatible scikit-learn version: artifact built with {artifact_sklearn!r}, "
             f"runtime has {sklearn.__version__!r}"
         )
+    if not hasattr(artifact["model"], "score_samples"):
+        raise ValueError("Anomaly model object does not implement score_samples()")
     return artifact
 
 

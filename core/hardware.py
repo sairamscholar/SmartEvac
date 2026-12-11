@@ -34,7 +34,9 @@ from core.data import (
 IndicatorState = Literal[
     "NORMAL",
     "ROUTE_UPDATED",
+    "CONDITIONAL_ROUTE",
     "NO_SAFE_ROUTE",
+    "DATA_UNAVAILABLE",
     "COMMUNICATION_FAILURE",
 ]
 MessageStatus = Literal["ACCEPTED", "DUPLICATE", "REJECTED"]
@@ -103,6 +105,9 @@ class MqttReceiverSnapshot:
     sensor_status: dict[str, str]
     recent_messages: tuple[MqttMessageEvent, ...]
     last_error: str | None
+    accepted_count: int = 0
+    duplicate_count: int = 0
+    rejected_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -168,6 +173,9 @@ class MqttSensorReceiver:
         self._sensor_states: dict[str, str] = {}
         self._events: deque[MqttMessageEvent] = deque(maxlen=50)
         self._last_error: str | None = None
+        self._accepted_count = 0
+        self._duplicate_count = 0
+        self._rejected_count = 0
         self._client.reconnect_delay_set(min_delay=1, max_delay=30)
         if username:
             self._client.username_pw_set(username, password)
@@ -252,6 +260,9 @@ class MqttSensorReceiver:
                 sensor_status=sensor_status,
                 recent_messages=tuple(self._events),
                 last_error=self._last_error,
+                accepted_count=self._accepted_count,
+                duplicate_count=self._duplicate_count,
+                rejected_count=self._rejected_count,
             )
 
     def publish(self, topic: str, payload: str) -> None:
@@ -434,7 +445,12 @@ class MqttSensorReceiver:
                 self._sensor_last_received[sensor_id] = received_at
                 self._sensor_states[sensor_id] = state
             self._events.append(event)
-            if status == "REJECTED":
+            if status == "ACCEPTED":
+                self._accepted_count += 1
+            elif status == "DUPLICATE":
+                self._duplicate_count += 1
+            elif status == "REJECTED":
+                self._rejected_count += 1
                 self._last_error = detail
         try:
             record_sensor_message_event(
@@ -529,8 +545,12 @@ class SimulatedExitIndicatorAdapter:
         )
 
     def update_route(self, route: object) -> ExitIndicatorCommand:
-        """Represent route state as a simulated normal, updated, or warning output."""
+        """Represent route state as a simulated normal, conditional, updated, or unavailable output."""
         available = _route_field(route, "available") is True
+        route_status = _route_field(route, "route_status")
+        origin_uncertain = _route_field(route, "origin_uncertain") is True
+        uses_unassessed = _route_field(route, "uses_unassessed_locations") is True
+        uses_medium = _route_field(route, "uses_medium_hazard_locations") is True
         route_nodes_value = _route_field(route, "route_nodes")
         route_nodes = (
             tuple(route_nodes_value)
@@ -540,8 +560,28 @@ class SimulatedExitIndicatorAdapter:
         exit_id_value = _route_field(route, "selected_exit")
         exit_id = exit_id_value if isinstance(exit_id_value, str) else None
         if not available:
-            state: IndicatorState = "NO_SAFE_ROUTE"
-            detail = "No safe route is available; simulated warning state selected."
+            if route_status == "DATA_UNAVAILABLE":
+                state: IndicatorState = "DATA_UNAVAILABLE"
+                detail = (
+                    "Monitored telemetry unavailable; no route can be evaluated."
+                )
+            else:
+                state = "NO_SAFE_ROUTE"
+                detail = (
+                    "NO ELIGIBLE ROUTE IDENTIFIED — No path satisfies the current "
+                    "simulation constraints."
+                )
+        elif (
+            route_status == "CONDITIONAL_ROUTE"
+            or origin_uncertain
+            or uses_unassessed
+            or uses_medium
+        ):
+            state = "CONDITIONAL_ROUTE"
+            detail = (
+                "Conditional simulated route (unreliable origin, MEDIUM hazard, or "
+                "unassessed locations traversed); not unconditionally verified."
+            )
         elif route_nodes == self._last_route:
             state = "NORMAL"
             detail = "Route is unchanged; simulated normal indication selected."
