@@ -23,9 +23,18 @@ def _get_config_value(name: str, default: str | None = None) -> str | None:
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 APP_TITLE = "SmartEvac"
+APP_VERSION = _get_config_value("SMARTEVAC_APP_VERSION", "2.1.0-rc") or "2.1.0-rc"
+ENVIRONMENT_NAME = _get_config_value("SMARTEVAC_ENV", "local") or "local"
 BUILDING_CONFIG_PATH = PROJECT_ROOT / "config" / "building.json"
 DATA_DIR = PROJECT_ROOT / "data"
-DATABASE_PATH = DATA_DIR / "smartevac.sqlite3"
+_DB_OVERRIDE = _get_config_value("SMARTEVAC_DATABASE_PATH")
+DATABASE_PATH = Path(_DB_OVERRIDE) if _DB_OVERRIDE else DATA_DIR / "smartevac.sqlite3"
+
+
+def resolve_database_path() -> Path:
+    """Resolve the effective SQLite path honoring dynamic env/secret staging overrides."""
+    override = _get_config_value("SMARTEVAC_DATABASE_PATH")
+    return Path(override) if override else DATA_DIR / "smartevac.sqlite3"
 
 # Experimental demonstration thresholds only; these are not certified safety limits.
 HAZARD_THRESHOLDS: dict[str, float] = {
@@ -79,6 +88,10 @@ MQTT_INDICATOR_TOPIC = (
 MQTT_USERNAME = _get_config_value("SMARTEVAC_MQTT_USERNAME") or None
 MQTT_PASSWORD = _get_config_value("SMARTEVAC_MQTT_PASSWORD") or None
 MQTT_COMMUNICATION_TIMEOUT_SECONDS = SENSOR_STALE_AFTER_SECONDS
-ALLOW_PUBLIC_HARDWARE_CONTROLS = (
-    _get_config_value("SMARTEVAC_ALLOW_PUBLIC_HARDWARE_CONTROLS", "true") or "true"
-).strip().lower() not in {"0", "false", "no", "off"}
+def allow_public_hardware_controls() -> bool:
+    """Return False when public hardware MQTT connect/publish controls are locked down."""
+    raw = _get_config_value("SMARTEVAC_ALLOW_PUBLIC_HARDWARE_CONTROLS", "true") or "true"
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+ALLOW_PUBLIC_HARDWARE_CONTROLS = allow_public_hardware_controls()

@@ -543,12 +543,33 @@ def test_audit_security_tls_boundaries_and_critical_edge_paths(tmp_path, monkeyp
     )
     assert tls_calls == [True]
 
-    # 2. Public hardware gate disables MQTT buttons when SMARTEVAC_ALLOW_PUBLIC_HARDWARE_CONTROLS=false
+    # 2. Public hardware gate enforces policy in both UI and core hardware receiver/publisher logic
     monkeypatch.setenv("SMARTEVAC_ALLOW_PUBLIC_HARDWARE_CONTROLS", "false")
+    locked_rx = MqttSensorReceiver(
+        tmp_path / "locked.sqlite3",
+        registry,
+        client_factory=lambda cid: _FakeTlsClient(),
+    )
+    assert locked_rx.start() is False
+    assert "security policy" in (locked_rx.snapshot().last_error or "").lower()
+    locked_rx._on_message(
+        None,
+        None,
+        SimpleNamespace(topic="smartevac/sensors/S01/reading", payload=json.dumps(_sample_reading(source="HARDWARE")).encode("utf-8")),
+    )
+    assert locked_rx.snapshot().accepted_count == 0
+    assert locked_rx.snapshot().rejected_count == 1
+    from core.hardware import MqttExitIndicatorAdapter
+
+    ind_adapter = MqttExitIndicatorAdapter(transport=_FakeTlsClient())
+    with pytest.raises(PermissionError, match="security policy"):
+        ind_adapter.publish_command(SimulatedExitIndicatorAdapter().communication_failure("test"))
+
     db_sec = tmp_path / "sec.sqlite3"
     dashboard = AppTest.from_file(str(APP_PATH), default_timeout=45)
     dashboard.session_state["_smartevac_database_path"] = str(db_sec)
     dashboard.run()
+    assert any("2.1.0-rc" in m.value for m in dashboard.markdown)
     next(w for w in dashboard.selectbox if w.key == "operating_mode").set_value("HARDWARE").run()
     assert not dashboard.exception
     assert next(w for w in dashboard.button if w.key == "mqtt_connect").disabled is True
@@ -587,7 +608,6 @@ def test_audit_security_tls_boundaries_and_critical_edge_paths(tmp_path, monkeyp
         apply_runtime_blockages(graph, blocked_passages=["R01 <-> EXIT-N"])
 
     # 5. Hardware constructor & lifecycle coverage (Task 4 -> core/hardware.py >= 90%)
-    from core.hardware import MqttExitIndicatorAdapter, SimulatedExitIndicatorAdapter
     with pytest.raises(ValueError):
         MqttSensorReceiver(tmp_path / "x.sqlite3", registry, broker_host=" ")
     with pytest.raises(ValueError):

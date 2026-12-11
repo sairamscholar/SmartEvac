@@ -20,11 +20,15 @@ import streamlit as st
 from config import (
     ALLOW_PUBLIC_HARDWARE_CONTROLS,
     APP_TITLE,
+    APP_VERSION,
     BUILDING_CONFIG_PATH,
     DATABASE_PATH,
+    ENVIRONMENT_NAME,
     FROZEN_READING_REPEAT_COUNT,
     HAZARD_THRESHOLDS,
     SENSOR_STALE_AFTER_SECONDS,
+    allow_public_hardware_controls,
+    resolve_database_path,
 )
 from core.building import (
     ROOM_TYPES,
@@ -795,9 +799,9 @@ def _resolve_scenario_target(
 
 
 def _dashboard_database_path() -> Path:
-    """Return the application DB path, with a session-only test override."""
+    """Return the application DB path, with session test override or staging config override."""
     configured_path = st.session_state.get("_smartevac_database_path")
-    return Path(configured_path) if configured_path else DATABASE_PATH
+    return Path(configured_path) if configured_path else resolve_database_path()
 
 
 def _sensor_ids_for_node(metadata: Mapping[str, object]) -> list[str]:
@@ -1908,11 +1912,11 @@ def render_operating_mode_controls(
         )
         return mode, None
 
-    allow_hw = ALLOW_PUBLIC_HARDWARE_CONTROLS and (
-        os.getenv("SMARTEVAC_ALLOW_PUBLIC_HARDWARE_CONTROLS", "true").strip().lower()
-        not in {"0", "false", "no", "off"}
-    )
+    allow_hw = ALLOW_PUBLIC_HARDWARE_CONTROLS and allow_public_hardware_controls()
     assert receiver is not None
+    if not allow_hw and was_active:
+        receiver.stop()
+        st.session_state["_smartevac_mqtt_active"] = False
     connect_column, disconnect_column, refresh_column = st.columns(3)
     connect_clicked = connect_column.button(
         "Connect / reconnect to MQTT",
@@ -3622,6 +3626,11 @@ def render_command_header(
         else "OPERATIONAL"
     )
     active_hazards = len(state_summary.get("active_hazards", set())) if state_summary else "—"
+    env_badge = (
+        f"v{APP_VERSION} ({ENVIRONMENT_NAME})"
+        if ENVIRONMENT_NAME and ENVIRONMENT_NAME.lower() != "local"
+        else f"v{APP_VERSION}"
+    )
     return dedent(f"""
         <div class="se-command-header">
           <div>
@@ -3629,6 +3638,7 @@ def render_command_header(
             <div class="se-subtitle">Emergency Operations Command Centre · {html.escape(building_name)}</div>
           </div>
           <div class="se-header-status">
+            <div><span class="se-label">VERSION</span><strong>{html.escape(env_badge)}</strong></div>
             <div><span class="se-label">OPERATING MODE</span><strong>{html.escape(mode)}</strong></div>
             <div><span class="se-label">DATA SOURCE</span><strong>{html.escape(source)}</strong></div>
             <div><span class="se-label">SYSTEM HEALTH</span><strong>{health_label}</strong></div>

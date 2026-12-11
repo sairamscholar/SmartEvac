@@ -23,6 +23,7 @@ from config import (
     MQTT_PASSWORD,
     MQTT_SENSOR_TOPIC,
     MQTT_USERNAME,
+    allow_public_hardware_controls,
 )
 from core.data import (
     DataSource,
@@ -185,6 +186,13 @@ class MqttSensorReceiver:
 
     def start(self) -> bool:
         """Start Paho's reconnecting network loop without blocking the dashboard."""
+        if not allow_public_hardware_controls():
+            self.stop()
+            with self._lock:
+                self._last_error = (
+                    "Hardware MQTT controls disabled by deployment security policy."
+                )
+            return False
         with self._lock:
             if self._loop_started:
                 return True
@@ -347,6 +355,15 @@ class MqttSensorReceiver:
         topic = getattr(message, "topic", "")
         payload = getattr(message, "payload", b"")
         sensor_hint = _sensor_hint(topic, payload, self.sensor_registry)
+        if not allow_public_hardware_controls():
+            self._record_event(
+                sensor_hint,
+                "REJECTED",
+                received_at,
+                "Inbound hardware MQTT rejected while hardware controls are disabled.",
+                state="INVALID",
+            )
+            return
         try:
             reading = parse_mqtt_sensor_message(
                 payload,
@@ -629,6 +646,10 @@ class MqttExitIndicatorAdapter:
 
     def publish_command(self, command: ExitIndicatorCommand) -> None:
         """Publish a command; delivery is not proof of physical LED activation."""
+        if not allow_public_hardware_controls():
+            raise PermissionError(
+                "Hardware MQTT indicator commands disabled by deployment security policy."
+            )
         payload = json.dumps(asdict(command), separators=(",", ":"), sort_keys=True)
         self.transport.publish(self.topic, payload)
 
