@@ -1,7 +1,25 @@
 """Central application settings and filesystem paths."""
 
 import os
+import sys
 from pathlib import Path
+
+
+def _get_config_value(name: str, default: str | None = None) -> str | None:
+    """Read configuration from environment variables, then Streamlit secrets."""
+    env_value = os.environ.get(name)
+    if env_value is not None and env_value != "":
+        return env_value
+    if "streamlit" in sys.modules:
+        try:
+            import streamlit as st
+
+            secret_value = st.secrets.get(name)
+            if secret_value is not None and str(secret_value) != "":
+                return str(secret_value)
+        except Exception:
+            pass
+    return default
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 APP_TITLE = "SmartEvac"
@@ -37,21 +55,27 @@ ROUTE_MEDIUM_HAZARD_PENALTY = 25.0
 ROUTE_DEFAULT_EDGE_DISTANCE = 1.0
 
 # Proposed local MQTT contract; replace these defaults with teammate/broker settings.
-MQTT_BROKER_HOST = os.environ.get("SMARTEVAC_MQTT_HOST", "127.0.0.1")
+MQTT_BROKER_HOST = _get_config_value("SMARTEVAC_MQTT_HOST", "127.0.0.1") or "127.0.0.1"
 try:
-    MQTT_BROKER_PORT = int(os.environ.get("SMARTEVAC_MQTT_PORT", "1883"))
+    MQTT_BROKER_PORT = int(_get_config_value("SMARTEVAC_MQTT_PORT", "1883") or "1883")
 except ValueError as error:
     raise ValueError("SMARTEVAC_MQTT_PORT must be an integer") from error
 if not 1 <= MQTT_BROKER_PORT <= 65535:
     raise ValueError("SMARTEVAC_MQTT_PORT must be between 1 and 65535")
-MQTT_SENSOR_TOPIC = os.environ.get(
-    "SMARTEVAC_MQTT_SENSOR_TOPIC",
-    "smartevac/sensors/+/reading",
+MQTT_SENSOR_TOPIC = (
+    _get_config_value(
+        "SMARTEVAC_MQTT_SENSOR_TOPIC",
+        "smartevac/sensors/+/reading",
+    )
+    or "smartevac/sensors/+/reading"
 )
-MQTT_INDICATOR_TOPIC = os.environ.get(
-    "SMARTEVAC_MQTT_INDICATOR_TOPIC",
-    "smartevac/indicators/command",
+MQTT_INDICATOR_TOPIC = (
+    _get_config_value(
+        "SMARTEVAC_MQTT_INDICATOR_TOPIC",
+        "smartevac/indicators/command",
+    )
+    or "smartevac/indicators/command"
 )
-MQTT_USERNAME = os.environ.get("SMARTEVAC_MQTT_USERNAME") or None
-MQTT_PASSWORD = os.environ.get("SMARTEVAC_MQTT_PASSWORD") or None
+MQTT_USERNAME = _get_config_value("SMARTEVAC_MQTT_USERNAME") or None
+MQTT_PASSWORD = _get_config_value("SMARTEVAC_MQTT_PASSWORD") or None
 MQTT_COMMUNICATION_TIMEOUT_SECONDS = SENSOR_STALE_AFTER_SECONDS

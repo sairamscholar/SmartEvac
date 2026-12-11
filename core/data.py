@@ -5,9 +5,11 @@ import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, TypedDict
+
+from config import FROZEN_READING_REPEAT_COUNT, SENSOR_STALE_AFTER_SECONDS
 
 DataSource = Literal["SIMULATION", "HARDWARE"]
 MessageEventStatus = Literal["ACCEPTED", "DUPLICATE", "REJECTED"]
@@ -34,6 +36,8 @@ SimulationScenario = Literal[
     "high_hazard_corridor",
     "sensor_missing",
     "sensor_invalid",
+    "stale_sensor",
+    "frozen_sensor",
     "no_safe_route",
 ]
 
@@ -49,6 +53,8 @@ SIMULATION_SCENARIOS: dict[SimulationScenario, str] = {
     "high_hazard_corridor": "High hazard in a corridor",
     "sensor_missing": "One sensor missing or unavailable",
     "sensor_invalid": "One sensor producing invalid readings",
+    "stale_sensor": "Stale sensor data (>120s old)",
+    "frozen_sensor": "Frozen sensor readings (repeated identical values)",
     "no_safe_route": "No safe route available",
 }
 
@@ -58,6 +64,8 @@ _TARGETED_SCENARIOS = {
     "high_hazard_corridor",
     "sensor_missing",
     "sensor_invalid",
+    "stale_sensor",
+    "frozen_sensor",
     "no_safe_route",
 }
 
@@ -137,25 +145,45 @@ def generate_simulated_readings(
     if target_location is not None and target_location not in sensor_registry.values():
         raise ValueError(f"No configured sensor is mapped to {target_location!r}")
 
-    generated_at = (
-        timestamp
+    base_time = (
+        datetime.fromisoformat(timestamp)
         if timestamp is not None
-        else datetime.now(timezone.utc).isoformat()
+        else datetime.now(timezone.utc)
     )
+    if base_time.tzinfo is None or base_time.utcoffset() is None:
+        raise ValueError("Simulation timestamp must include a timezone")
+    generated_at = base_time.isoformat()
     readings: list[dict[str, object]] = []
     for index, (sensor_id, location_id) in enumerate(sorted(sensor_registry.items())):
         smoke = 3.0 + index
         air_quality = 60.0 + index * 2
         temperature = 21.0 + index * 0.3
         humidity = 45.0 + index
-        humidity += (step % 10) * 0.1
 
-        increase = step + 1
-        if scenario in ("smoke_increasing", "combined_increasing"):
-            smoke += 8.0 * increase
-        if scenario in ("temperature_increasing", "combined_increasing"):
-            temperature += 1.5 * increase
         is_target = location_id == target_location
+        if scenario == "frozen_sensor" and is_target:
+            for offset in range(FROZEN_READING_REPEAT_COUNT - 1, -1, -1):
+                frozen_ts = (base_time - timedelta(seconds=offset)).isoformat()
+                readings.append(
+                    {
+                        "sensor_id": sensor_id,
+                        "room_id": location_id,
+                        "smoke": smoke,
+                        "air_quality": air_quality,
+                        "temperature": temperature,
+                        "humidity": humidity,
+                        "timestamp": frozen_ts,
+                    }
+                )
+            continue
+
+        humidity += (step % 10) * 0.1
+        increase = step + 1
+        escalate_location = target_location is None or is_target
+        if scenario in ("smoke_increasing", "combined_increasing") and escalate_location:
+            smoke += 8.0 * increase
+        if scenario in ("temperature_increasing", "combined_increasing") and escalate_location:
+            temperature += 1.5 * increase
         if scenario == "smoke_classroom" and is_target:
             smoke += 25.0
         elif scenario == "no_safe_route":
@@ -163,6 +191,11 @@ def generate_simulated_readings(
         elif scenario in {"high_hazard_lab", "high_hazard_corridor"} and is_target:
             smoke += 60.0
 
+        reading_timestamp = (
+            (base_time - timedelta(seconds=SENSOR_STALE_AFTER_SECONDS + 60)).isoformat()
+            if scenario == "stale_sensor" and is_target
+            else generated_at
+        )
         reading: dict[str, object] = {
             "sensor_id": sensor_id,
             "room_id": location_id,
@@ -170,7 +203,7 @@ def generate_simulated_readings(
             "air_quality": air_quality,
             "temperature": temperature,
             "humidity": humidity,
-            "timestamp": generated_at,
+            "timestamp": reading_timestamp,
         }
         if scenario == "missing_values" and target_location is None:
             del reading["humidity"]
@@ -476,7 +509,6 @@ def load_sensor_readings(
     _validate_source(source)
     if not database_path.exists():
         return []
-    initialize_database(database_path)
     initialize_database(database_path)
     with closing(sqlite3.connect(database_path)) as connection:
         query = """

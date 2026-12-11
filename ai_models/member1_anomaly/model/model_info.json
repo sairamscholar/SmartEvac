@@ -1,0 +1,42 @@
+{
+  "extreme_bounds": {
+    "temperature": [
+      7.854679999999985,
+      38.43532000000005
+    ],
+    "humidity": [
+      6.45471999999997,
+      88.83548000000009
+    ],
+    "smoke": [
+      -28.07528500000004,
+      85.22561500000012
+    ],
+    "air_quality": [
+      -41.086085000000224,
+      143.25825500000067
+    ]
+  },
+  "threshold": 0.6049017788031714,
+  "features": [
+    "temperature",
+    "humidity",
+    "smoke",
+    "air_quality"
+  ],
+  "baseline_median": {
+    "temperature": 23.01,
+    "humidity": 47.93,
+    "smoke": 9.86,
+    "air_quality": 48.35
+  },
+  "baseline_scale": {
+    "temperature": 2.5055940000000017,
+    "humidity": 6.642047999999995,
+    "smoke": 7.175783999999999,
+    "air_quality": 15.804516000000005
+  },
+  "sklearn_version": "1.9.1",
+  "synthetic_training_data": true,
+  "validated_on_real_data": false
+}

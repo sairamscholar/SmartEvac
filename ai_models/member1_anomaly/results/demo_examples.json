@@ -1,0 +1,151 @@
+{
+  "normal": {
+    "sensor_id": "S01",
+    "room_id": "room_1",
+    "timestamp": "2026-12-07T11:00:00Z",
+    "is_anomalous": false,
+    "anomaly_score": 0.3902,
+    "threshold": 0.6049,
+    "status": "normal",
+    "detected_by": null,
+    "deviating_features": [],
+    "pattern": null,
+    "explanation": "Reading is consistent with normal training patterns."
+  },
+  "unusual smoke": {
+    "sensor_id": "S01",
+    "room_id": "room_1",
+    "timestamp": "2026-12-07T11:00:00Z",
+    "is_anomalous": true,
+    "anomaly_score": 0.5781,
+    "threshold": 0.6049,
+    "status": "anomalous",
+    "detected_by": "range_extreme",
+    "deviating_features": [
+      {
+        "feature": "smoke",
+        "value": 650.0,
+        "robust_z": 89.2
+      }
+    ],
+    "pattern": "single_feature",
+    "explanation": "Only smoke is far from normal while others look normal; could be a localized event or a faulty sensor. Not a hazard level and not proof of sensor failure."
+  },
+  "unusual temperature": {
+    "sensor_id": "S01",
+    "room_id": "room_1",
+    "timestamp": "2026-12-07T11:00:00Z",
+    "is_anomalous": true,
+    "anomaly_score": 0.5535,
+    "threshold": 0.6049,
+    "status": "anomalous",
+    "detected_by": "range_extreme",
+    "deviating_features": [
+      {
+        "feature": "temperature",
+        "value": 70.0,
+        "robust_z": 18.8
+      }
+    ],
+    "pattern": "single_feature",
+    "explanation": "Only temperature is far from normal while others look normal; could be a localized event or a faulty sensor. Not a hazard level and not proof of sensor failure."
+  },
+  "smoke high, air normal": {
+    "sensor_id": "S01",
+    "room_id": "room_1",
+    "timestamp": "2026-12-07T11:00:00Z",
+    "is_anomalous": true,
+    "anomaly_score": 0.6105,
+    "threshold": 0.6049,
+    "status": "anomalous",
+    "detected_by": "isolation_forest+range_extreme",
+    "deviating_features": [
+      {
+        "feature": "smoke",
+        "value": 500.0,
+        "robust_z": 68.3
+      }
+    ],
+    "pattern": "single_feature",
+    "explanation": "Only smoke is far from normal while others look normal; could be a localized event or a faulty sensor. Not a hazard level and not proof of sensor failure."
+  },
+  "hot + very dry": {
+    "sensor_id": "S01",
+    "room_id": "room_1",
+    "timestamp": "2026-12-07T11:00:00Z",
+    "is_anomalous": true,
+    "anomaly_score": 0.6281,
+    "threshold": 0.6049,
+    "status": "anomalous",
+    "detected_by": "isolation_forest+range_extreme",
+    "deviating_features": [
+      {
+        "feature": "temperature",
+        "value": 48.0,
+        "robust_z": 10.0
+      },
+      {
+        "feature": "humidity",
+        "value": 6.0,
+        "robust_z": -6.3
+      }
+    ],
+    "pattern": "multi_feature",
+    "explanation": "Several features are unusual together (temperature, humidity); this is consistent with a real event but could also be a shared fault. Not a hazard level and not proof of sensor failure."
+  },
+  "correlated rise (fire-like)": {
+    "sensor_id": "S01",
+    "room_id": "room_1",
+    "timestamp": "2026-12-07T11:00:00Z",
+    "is_anomalous": true,
+    "anomaly_score": 0.7592,
+    "threshold": 0.6049,
+    "status": "anomalous",
+    "detected_by": "isolation_forest+range_extreme",
+    "deviating_features": [
+      {
+        "feature": "smoke",
+        "value": 550.0,
+        "robust_z": 75.3
+      },
+      {
+        "feature": "air_quality",
+        "value": 350.0,
+        "robust_z": 19.1
+      },
+      {
+        "feature": "temperature",
+        "value": 65.0,
+        "robust_z": 16.8
+      }
+    ],
+    "pattern": "multi_feature",
+    "explanation": "Several features are unusual together (smoke, air_quality, temperature); this is consistent with a real event but could also be a shared fault. Not a hazard level and not proof of sensor failure."
+  },
+  "missing smoke": {
+    "sensor_id": "S01",
+    "room_id": "room_1",
+    "timestamp": "2026-12-07T11:00:00Z",
+    "is_anomalous": null,
+    "anomaly_score": null,
+    "threshold": null,
+    "status": "not_scored",
+    "detected_by": null,
+    "deviating_features": [],
+    "pattern": null,
+    "explanation": "Not scored (smoke missing/non-numeric). Handle via the existing missing/invalid-reading checks."
+  },
+  "invalid humidity (140)": {
+    "sensor_id": "S01",
+    "room_id": "room_1",
+    "timestamp": "2026-12-07T11:00:00Z",
+    "is_anomalous": null,
+    "anomaly_score": null,
+    "threshold": null,
+    "status": "not_scored",
+    "detected_by": null,
+    "deviating_features": [],
+    "pattern": null,
+    "explanation": "Not scored (humidity=140 outside scorable range [0.0, 100.0]). Handle via the existing missing/invalid-reading checks."
+  }
+}

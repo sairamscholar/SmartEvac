@@ -39,7 +39,7 @@
     {"id": "FAC01", "name": "Faculty room", "type": "faculty_room", "coordinates": {"x": 10, "y": 67}, "sensor_ids": ["S05"]},
     {"id": "STF01", "name": "Staff room", "type": "staff_room", "coordinates": {"x": 58, "y": 92}},
     {"id": "STO01", "name": "Storage room", "type": "storage_room", "coordinates": {"x": 10, "y": 33}},
-    {"id": "COM01", "name": "Common area", "type": "common_area", "coordinates": {"x": 80, "y": 68}, "sensor_ids": ["S06"]},
+    {"id": "COM01", "name": "Common area", "type": "common_area", "coordinates": {"x": 85, "y": 71}, "sensor_ids": ["S06"]},
     {"id": "COURT", "name": "Central open courtyard", "type": "courtyard", "coordinates": {"x": 60, "y": 50}},
     {"id": "EXIT-N", "name": "North emergency exit", "type": "exit", "coordinates": {"x": 8, "y": 80}},
     {"id": "EXIT-S", "name": "South emergency exit", "type": "exit", "coordinates": {"x": 112, "y": 20}}

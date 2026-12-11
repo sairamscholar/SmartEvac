@@ -2,6 +2,7 @@
 
 import json
 import math
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -95,10 +96,73 @@ def build_graph(config: dict[str, Any]) -> nx.Graph:
     graph = nx.Graph()
     graph.add_nodes_from((node["id"], dict(node)) for node in config["nodes"])
     graph.add_edges_from(
-        (edge["source"], edge["target"], edge)
+        (edge["source"], edge["target"], dict(edge))
         for edge in config["edges"]
     )
     return graph
+
+
+def format_passage_id(source: str, target: str) -> str:
+    """Return the canonical passage label matching routing output keys."""
+    return f"{source} <-> {target}"
+
+
+def get_passages(graph: nx.Graph) -> list[dict[str, str]]:
+    """Return passage identifiers and endpoint metadata in graph edge order."""
+    passages: list[dict[str, str]] = []
+    for source, target in graph.edges:
+        passages.append(
+            {
+                "id": format_passage_id(source, target),
+                "source": source,
+                "target": target,
+            }
+        )
+    return passages
+
+
+def apply_runtime_blockages(
+    graph: nx.Graph,
+    *,
+    blocked_exits: Iterable[str] = (),
+    blocked_passages: Iterable[str | tuple[str, str]] = (),
+) -> nx.Graph:
+    """Return a non-mutating copy of graph with runtime exit/passage blockages."""
+    runtime_graph = nx.Graph()
+    runtime_graph.add_nodes_from(
+        (node_id, dict(metadata)) for node_id, metadata in graph.nodes(data=True)
+    )
+    runtime_graph.add_edges_from(
+        (source, target, dict(edge_data))
+        for source, target, edge_data in graph.edges(data=True)
+    )
+
+    passage_lookup: dict[str, tuple[str, str]] = {}
+    for source, target in runtime_graph.edges:
+        passage_lookup[format_passage_id(source, target)] = (source, target)
+        passage_lookup[format_passage_id(target, source)] = (source, target)
+
+    for exit_id in blocked_exits:
+        if exit_id not in runtime_graph:
+            raise ValueError(f"Unknown exit location: {exit_id!r}")
+        if runtime_graph.nodes[exit_id].get("type") != "exit":
+            raise ValueError(f"Location {exit_id!r} is not a configured exit")
+        runtime_graph.nodes[exit_id]["available"] = False
+        runtime_graph.nodes[exit_id]["status"] = "blocked"
+
+    for passage in blocked_passages:
+        if isinstance(passage, str):
+            if passage not in passage_lookup:
+                raise ValueError(f"Unknown passage: {passage!r}")
+            source, target = passage_lookup[passage]
+        else:
+            source, target = passage
+            if not runtime_graph.has_edge(source, target):
+                raise ValueError(f"Unknown passage: {source!r} <-> {target!r}")
+        runtime_graph[source][target]["available"] = False
+        runtime_graph[source][target]["status"] = "blocked"
+
+    return runtime_graph
 
 
 def find_disconnected_components(graph: nx.Graph) -> list[set[str]]:

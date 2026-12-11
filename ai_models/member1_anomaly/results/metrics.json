@@ -1,0 +1,33 @@
+{
+  "note": "Synthetic, author-generated anomalies. Sanity check only; NOT real-world accuracy.",
+  "n_normal": 3000,
+  "n_anomaly": 2100,
+  "roc_auc": 0.9757,
+  "pr_auc": 0.9592,
+  "precision": 0.9864,
+  "recall": 1.0,
+  "f1": 0.9931,
+  "hybrid_false_positive_rate_on_normal": 0.0097,
+  "isolation_forest_only": {
+    "recall": 0.5224,
+    "precision": 0.9742,
+    "recall_by_type": {
+      "air_quality_spike": 0.09,
+      "correlated_multi_sensor_rise": 1.0,
+      "hot_and_bone_dry": 1.0,
+      "smoke_high_air_normal": 0.87,
+      "smoke_spike": 0.527,
+      "temperature_drop": 0.083,
+      "temperature_spike": 0.087
+    }
+  },
+  "hybrid_recall_by_type": {
+    "air_quality_spike": 1.0,
+    "correlated_multi_sensor_rise": 1.0,
+    "hot_and_bone_dry": 1.0,
+    "smoke_high_air_normal": 1.0,
+    "smoke_spike": 1.0,
+    "temperature_drop": 1.0,
+    "temperature_spike": 1.0
+  }
+}
